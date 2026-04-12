@@ -1,0 +1,31 @@
+# ── Python ──────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# ── Environnements virtuels ──────────────
+venv/
+.venv/
+env/
+.env/
+
+# ── Rapports générés (données personnelles) ──
+reports/snapshots/*.json
+reports/alerts/*.json
+reports/cleanup_*.json
+
+# ── Logs ────────────────────────────────
+*.log
+
+# ── OS ──────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── IDE ─────────────────────────────────
+.vscode/
+.idea/
+*.code-workspace

@@ -1,0 +1,39 @@
+elasticsearch:
+  url: "http://localhost:9200"
+  index_name: "nas_catalog"
+  chunk_size: 2000
+
+nas_sources:
+  - path: "C:/Users/axjui/Downloads"
+    label: "Telechargements"
+
+options:
+  calculate_hash: false # Désactivé par défaut pour la vitesse
+  scan_threads: 4
+
+alerts:
+  enabled: true
+  email:
+    smtp_host: "smtp.gmail.com"
+    smtp_port: 587
+    smtp_user: ""
+    smtp_password: ""
+    recipient: ""
+  rules:
+    - name: "Volume total dépasse seuil"
+      type: "total_size_threshold"
+      threshold_gb: 500
+      enabled: true
+    - name: "Trop de fichiers parasites"
+      type: "junk_count_threshold"
+      extensions: [".tmp", ".log", ".bak"]
+      threshold: 1000
+      enabled: true
+    - name: "Aucune modification détectée"
+      type: "no_recent_files"
+      days: 30
+      enabled: true
+    - name: "Fichier très lourd apparu"
+      type: "large_file_appeared"
+      threshold_gb: 10
+      enabled: true
