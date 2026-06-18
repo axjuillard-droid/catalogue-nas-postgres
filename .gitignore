@@ -10,12 +10,16 @@ __pycache__/
 venv/
 .venv/
 env/
-.env/
+
+# !! IMPORTANT : .env contient des secrets — ne JAMAIS committer !!
+.env
 
 # ── Rapports générés (données personnelles) ──
 reports/snapshots/*.json
 reports/alerts/*.json
 reports/cleanup_*.json
+reports/thumbnails/         # Vignettes générées (Chantier 4)
+reports/scan_cache.db       # Cache SQLite scan incrémental (Chantier 3)
 
 # ── Logs ────────────────────────────────
 *.log
@@ -29,3 +33,14 @@ desktop.ini
 .vscode/
 .idea/
 *.code-workspace
+
+# ── Frontend React/Vite (Chantier 2) ────
+app/frontend/node_modules/
+app/frontend/dist/
+app/static/dist/
+
+# ── Module sémantique (Chantier 5) ──────
+semantic/models/            # Modèles ML volumineux (~90 Mo+)
+
+# ── Docker ──────────────────────────────
+.docker/

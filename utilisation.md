@@ -112,9 +112,18 @@ python indexer.py
 2026-04-12 13:21:20 - INFO - ✓ Snapshot sauvegardé : reports/snapshots/snapshot_20260412_132120.json
 ```
 
-### Comportement idempotent
+### Comportement idempotent et Incrémental Intelligent
 
-Relancer `python indexer.py` ne crée **pas de doublons** — ES met à jour les documents existants grâce à l'`_id` stable (MD5 du chemin).
+Grâce à la base de données SQLite locale (`reports/scan_cache.db`), relancer `python indexer.py` ne re-scanne pas inutilement l'intégralité du disque ! L'indexeur détectera les fichiers n'ayant pas été modifiés (même date, même taille) et les ignorera. Les temps d'indexation seront donc réduits magistralement (ex: 20 secondes au lieu de 6 minutes).
+
+De plus, si un fichier a été supprimé sur votre disque, le script s'en rend compte et procède à un **nettoyage automatique** de la base Elasticsearch en fin de scan !
+
+Si vous avez besoin d'options avancées (pour relancer un scan forcé par exemple), utilisez :
+```powershell
+python indexer.py --full-rescan          # Ignore le cache
+python indexer.py --source MY_NAS_LABEL  # Scan 1 seule source précise
+python indexer.py --dry-run              # Simuler le processus
+```
 
 ### Snapshot automatique
 
@@ -155,7 +164,7 @@ La page d'accueil affiche :
 
 | Fonctionnalité | Description |
 |---|---|
-| **Recherche full-text** | Cherche dans le nom, le chemin et l'extension (fuzzy) |
+| **Recherche full-text** | Cherche dans le nom, le chemin et l'extension. |
 | **Filtre par source** | Limite aux fichiers d'un NAS ou dossier précis |
 | **Filtre par extension** | PDF, MP4, DOCX, XLSX, ZIP… |
 | **Filtre par tags** | Multi-select des tags existants |
@@ -166,6 +175,7 @@ La page d'accueil affiche :
 | **Ouvrir le fichier** | Bouton 🗂️ génère un lien `file://` pour ouvrir directement |
 | **Tags éditables** | Pills colorées + popover inline pour ajouter/retirer des tags |
 | **Export CSV** | Bouton visible dès qu'une recherche est active (jusqu'à 50 000 fichiers) |
+| **Vignettes Thumbnail**| ⭐ Passez la souris sur une ligne ! L'app lira et générera une petite miniature si c'est un PDF, Image, ou Vidéo MP4 |
 
 > ⚠️ Le lien **Ouvrir** (`file://`) ne fonctionne que si le navigateur s'exécute sur la même machine que les fichiers.
 

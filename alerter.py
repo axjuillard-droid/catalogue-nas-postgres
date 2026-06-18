@@ -195,7 +195,8 @@ def main():
         print(json.dumps({"triggered": [], "skipped": "alerts disabled"}))
         return
 
-    es_url = config["elasticsearch"]["url"]
+    import os
+    es_url = os.environ.get("ES_URL", config["elasticsearch"]["url"])
     index_name = config["elasticsearch"]["index_name"]
 
     try:

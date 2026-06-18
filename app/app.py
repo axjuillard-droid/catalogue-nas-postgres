@@ -12,15 +12,25 @@ import subprocess
 import hashlib
 from datetime import datetime
 from pathlib import Path
-from flask import Flask, jsonify, request, render_template, abort, Response, stream_with_context
+from flask import Flask, jsonify, request, render_template, abort, Response, stream_with_context, send_from_directory, send_file
 from elasticsearch import Elasticsearch, exceptions as es_exceptions
+import sys
+
+try:
+    from PIL import Image
+    import pdf2image
+    THUMBNAIL_LIBS_AVAILABLE = True
+except ImportError:
+    THUMBNAIL_LIBS_AVAILABLE = False
+
 
 # ──────────────────────────────────────────────
 # Config
 # ──────────────────────────────────────────────
-CONFIG_PATH = os.environ.get("CONFIG_PATH", "../config.yml")
 # Répertoire racine du projet (parent du dossier app/)
 PROJECT_ROOT = Path(__file__).parent.parent
+# Chemin absolu vers config.yml — fonctionne quel que soit le CWD de lancement
+CONFIG_PATH = os.environ.get("CONFIG_PATH", str(PROJECT_ROOT / "config.yml"))
 
 def load_config():
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -41,12 +51,22 @@ def get_index():
     return idx
 
 
+
+
+
+
 # ──────────────────────────────────────────────
 # Routes UI
 # ──────────────────────────────────────────────
-@app.route("/")
-def index():
-    return render_template("index.html")
+@app.route('/', defaults={'path': ''})
+@app.route('/<path:path>')
+def serve_react(path):
+    if path.startswith('api/'):
+        return {'error': 'Not found'}, 404
+    dist_dir = os.path.join(os.path.dirname(__file__), 'static', 'dist')
+    if os.path.exists(os.path.join(dist_dir, path)) and path != "":
+        return send_from_directory(dist_dir, path)
+    return send_from_directory(dist_dir, 'index.html')
 
 
 # ──────────────────────────────────────────────
@@ -66,14 +86,17 @@ def api_search():
       from     : offset pagination (défaut: 0)
       size     : nb résultats (défaut: 20, max: 100)
     """
-    q       = request.args.get("q", "").strip()
-    source  = request.args.get("source", "")
-    ext     = request.args.get("ext", "")
-    empty   = request.args.get("empty", "") == "true"
-    sort_by = request.args.get("sort", "date_modification")
-    order   = request.args.get("order", "desc")
-    from_   = max(0, int(request.args.get("from", 0)))
-    size    = min(100, max(1, int(request.args.get("size", 20))))
+    q          = request.args.get("q", "").strip()
+    source     = request.args.get("source", "")
+    ext        = request.args.get("ext", "")
+    empty      = request.args.get("empty", "") == "true"
+    sort_by    = request.args.get("sort", "date_modification")
+    order      = request.args.get("order", "desc")
+    from_      = max(0, int(request.args.get("from", 0)))
+    size       = min(100, max(1, int(request.args.get("size", 20))))
+    date_mode  = request.args.get("date_mode", "")
+    date_start = request.args.get("date_start", "")
+    date_end   = request.args.get("date_end", "")
     # Tags : accepte ?tags=a&tags=b ou ?tags=a,b
     tags_raw = request.args.getlist("tags")
     tags = []
@@ -85,7 +108,7 @@ def api_search():
         must_clauses.append({
             "multi_match": {
                 "query": q,
-                "fields": ["nom_fichier^3", "chemin_complet", "extension"],
+                "fields": ["nom_fichier^3", "chemin_complet", "chemin_complet.hierarchy", "extension"],
                 "type": "best_fields",
                 "fuzziness": "AUTO"
             }
@@ -102,6 +125,21 @@ def api_search():
         filter_clauses.append({"term": {"est_vide": True}})
     if tags:
         filter_clauses.append({"terms": {"tags": tags}})
+
+    if date_mode and (date_start or date_end):
+        range_query = {}
+        if date_mode == "after" and date_start:
+            range_query["gte"] = date_start
+        elif date_mode == "before" and date_end:
+            range_query["lte"] = date_end
+        elif date_mode == "between":
+            if date_start:
+                range_query["gte"] = date_start
+            if date_end:
+                range_query["lte"] = date_end
+        
+        if range_query:
+            filter_clauses.append({"range": {"date_modification": range_query}})
 
     es_query = {
         "track_total_hits": True,
@@ -209,6 +247,48 @@ def api_stats():
 
 
 # ──────────────────────────────────────────────
+# API – Cache (Scan Incrémental)
+# ──────────────────────────────────────────────
+@app.route("/api/cache/stats")
+def api_cache_stats():
+    import sqlite3
+    config = load_config()
+    cache_path = config.get("incremental", {}).get("cache_path", "reports/scan_cache.db")
+    db_file = PROJECT_ROOT / cache_path
+    
+    if not db_file.exists():
+        return jsonify({"total_cached": 0, "db_size_bytes": 0, "last_run": None, "sources": {}})
+        
+    try:
+        conn = sqlite3.connect(str(db_file), timeout=5.0)
+        cur = conn.cursor()
+        
+        cur.execute("SELECT COUNT(*) FROM file_cache")
+        total_cached = cur.fetchone()[0]
+        
+        cur.execute("SELECT MAX(last_seen) FROM file_cache")
+        last_run = cur.fetchone()[0]
+        
+        cur.execute("SELECT source_label, COUNT(*), MAX(last_seen) FROM file_cache GROUP BY source_label")
+        sources_data = cur.fetchall()
+        
+        sources = {}
+        for row in sources_data:
+            sources[row[0]] = {"cached": row[1], "last_seen": row[2]}
+            
+        conn.close()
+        
+        return jsonify({
+            "total_cached": total_cached,
+            "db_size_bytes": db_file.stat().st_size,
+            "last_run": last_run,
+            "sources": sources
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ──────────────────────────────────────────────
 # API – Sources disponibles
 # ──────────────────────────────────────────────
 @app.route("/api/sources")
@@ -282,12 +362,15 @@ def api_export_csv():
     Mêmes paramètres que /api/search mais sans pagination.
     Paramètre supplémentaire : categorie (pour l'export nettoyage)
     """
-    q        = request.args.get("q", "").strip()
-    source   = request.args.get("source", "")
-    ext      = request.args.get("ext", "")
-    empty    = request.args.get("empty", "") == "true"
-    sort_by  = request.args.get("sort", "date_modification")
-    order    = request.args.get("order", "desc")
+    q          = request.args.get("q", "").strip()
+    source     = request.args.get("source", "")
+    ext        = request.args.get("ext", "")
+    empty      = request.args.get("empty", "") == "true"
+    sort_by    = request.args.get("sort", "date_modification")
+    order      = request.args.get("order", "desc")
+    date_mode  = request.args.get("date_mode", "")
+    date_start = request.args.get("date_start", "")
+    date_end   = request.args.get("date_end", "")
     tags_raw = request.args.getlist("tags")
     tags = []
     for t in tags_raw:
@@ -296,7 +379,7 @@ def api_export_csv():
     paths_json = request.args.get("paths", "")
     include_category = request.args.get("include_category", "false") == "true"
 
-    must_clauses = [{"multi_match": {"query": q, "fields": ["nom_fichier^3", "chemin_complet"], "fuzziness": "AUTO"}}] if q else [{"match_all": {}}]
+    must_clauses = [{"multi_match": {"query": q, "fields": ["nom_fichier^3", "chemin_complet", "chemin_complet.hierarchy"], "fuzziness": "AUTO"}}] if q else [{"match_all": {}}]
     filter_clauses = []
     if source:
         filter_clauses.append({"term": {"nas_origine": source}})
@@ -306,6 +389,21 @@ def api_export_csv():
         filter_clauses.append({"term": {"est_vide": True}})
     if tags:
         filter_clauses.append({"terms": {"tags": tags}})
+
+    if date_mode and (date_start or date_end):
+        range_query = {}
+        if date_mode == "after" and date_start:
+            range_query["gte"] = date_start
+        elif date_mode == "before" and date_end:
+            range_query["lte"] = date_end
+        elif date_mode == "between":
+            if date_start:
+                range_query["gte"] = date_start
+            if date_end:
+                range_query["lte"] = date_end
+        
+        if range_query:
+            filter_clauses.append({"range": {"date_modification": range_query}})
 
     base_query = {
         "query": {"bool": {"must": must_clauses, "filter": filter_clauses}},
@@ -460,7 +558,7 @@ def _get_script_path(script_name: str) -> str:
 @app.route("/api/cleanup/scan", methods=["POST"])
 def api_cleanup_scan():
     """Lance cleaner.py en subprocess et retourne le rapport JSON."""
-    config_path = str(PROJECT_ROOT / "config.yml")
+    config_path = CONFIG_PATH
     args_data = request.get_json(force=True) or {}
     years = str(args_data.get("years", 3))
 
@@ -506,7 +604,11 @@ def api_cleanup_delete():
     """
     Supprime les fichiers sélectionnés.
     Body JSON : { "paths": ["chemin1", "chemin2", ...] }
+    Après suppression physique, retire aussi les entrées :
+      - de l'index Elasticsearch
+      - du cache SQLite incrémental (reports/scan_cache.db)
     """
+    import sqlite3 as _sqlite3
     data = request.get_json(force=True)
     paths = data.get("paths", [])
     if not paths:
@@ -526,22 +628,39 @@ def api_cleanup_delete():
         except Exception as e:
             errors.append({"path": path_str, "error": str(e)})
 
-    # Bulk-delete ES des documents correspondants
     if deleted:
+        doc_ids = [
+            hashlib.md5(os.path.normpath(p).encode("utf-8", errors="replace")).hexdigest()
+            for p in deleted
+        ]
+
+        # Bulk-delete ES des documents correspondants
         try:
             es = get_es()
             idx = get_index()
-            # Calcul des _id (MD5 du chemin normalisé, comme dans indexer.py)
-            import hashlib
-            bulk_body = []
-            for path_str in deleted:
-                doc_id = hashlib.md5(
-                    os.path.normpath(path_str).encode("utf-8", errors="replace")
-                ).hexdigest()
-                bulk_body.append({"delete": {"_index": idx, "_id": doc_id}})
+            bulk_body = [
+                {"delete": {"_index": idx, "_id": doc_id}}
+                for doc_id in doc_ids
+            ]
             es.bulk(body=bulk_body)
         except Exception as e:
             errors.append({"path": "_elasticsearch_bulk_delete", "error": str(e)})
+
+        # Suppression du cache SQLite incrémental
+        try:
+            config = load_config()
+            cache_path = config.get("incremental", {}).get("cache_path", "reports/scan_cache.db")
+            db_file = PROJECT_ROOT / cache_path
+            if db_file.exists():
+                conn = _sqlite3.connect(str(db_file), timeout=10.0)
+                conn.executemany(
+                    "DELETE FROM file_cache WHERE path_hash = ?",
+                    [(doc_id,) for doc_id in doc_ids]
+                )
+                conn.commit()
+                conn.close()
+        except Exception as e:
+            errors.append({"path": "_sqlite_cache_delete", "error": str(e)})
 
     return jsonify({
         "deleted_count": len(deleted),
@@ -551,96 +670,138 @@ def api_cleanup_delete():
     })
 
 
+# Routes /api/alerts supprimées (fonctionnalité retirée)
+
+
 # ──────────────────────────────────────────────
-# API – Alertes
+# API – Vignettes (Thumbnails)
 # ──────────────────────────────────────────────
-@app.route("/api/alerts/run", methods=["POST"])
-def api_alerts_run():
-    """Lance alerter.py en subprocess et retourne les résultats."""
-    config_path = str(PROJECT_ROOT / "config.yml")
+SUPPORTED_EXTENSIONS = {
+    'images': {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff'},
+    'pdfs': {'.pdf'},
+    'videos': {'.mp4', '.avi', '.mkv', '.mov', '.wmv'}
+}
+THUMBNAIL_SIZE = (200, 200)
+
+@app.route("/api/thumbnail")
+def api_thumbnail():
+    if not THUMBNAIL_LIBS_AVAILABLE:
+        return jsonify({"error": "Bibliothèques de vignettes non installées"}), 501
+    
+    path_str = request.args.get("path")
+    if not path_str:
+        return jsonify({"error": "Paramètre 'path' manquant"}), 400
+    
+    config = load_config()
+    thumb_cfg = config.get("thumbnails", {})
+    if not thumb_cfg.get("enabled", True):
+        return jsonify({"error": "Service de vignettes désactivé"}), 503
+
+    p = Path(path_str)
+    ext = p.suffix.lower()
+    
+    # Sécurité : Vérifier l'extension
+    is_supported = False
+    for cat in SUPPORTED_EXTENSIONS.values():
+        if ext in cat:
+            is_supported = True
+            break
+    if not is_supported:
+        return jsonify({"error": f"Extension non supportée : {ext}"}), 400
+
+    # Sécurité : Vérifier l'existence physique et la taille
+    if not p.exists():
+        return jsonify({"error": "Fichier introuvable sur le disque"}), 404
+        
+    max_size_mb = thumb_cfg.get("max_file_size_mb", 500)
+    if p.stat().st_size > max_size_mb * 1024 * 1024:
+        return jsonify({"error": f"Fichier trop volumineux (> {max_size_mb} Mo)"}), 413
+
+    # Sécurité : Anti path-traversal / Vérification ES
     try:
-        result = subprocess.run(
-            ["python", _get_script_path("alerter.py"), "--config", config_path],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            cwd=str(PROJECT_ROOT)
-        )
-        if result.returncode != 0:
-            return jsonify({"error": "alerter.py a échoué", "stderr": result.stderr[-2000:]}), 500
-
-        lines = [l for l in result.stdout.strip().splitlines() if l.strip()]
-        if not lines:
-            return jsonify({"triggered": [], "triggered_count": 0})
-
-        # La dernière ligne stdout est le JSON
-        data = json.loads(lines[-1])
-        return jsonify(data)
-
-    except subprocess.TimeoutExpired:
-        return jsonify({"error": "Délai dépassé"}), 504
+        es = get_es()
+        doc_id = hashlib.md5(os.path.normpath(path_str).encode("utf-8", errors="replace")).hexdigest()
+        if not es.exists(index=get_index(), id=doc_id):
+            return jsonify({"error": "Accès refusé : fichier non indexé"}), 403
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": f"Erreur validation ES : {str(e)}"}), 500
+
+    # Gestion du cache
+    cache_dir = PROJECT_ROOT / thumb_cfg.get("cache_dir", "reports/thumbnails")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_key = hashlib.md5(path_str.encode()).hexdigest() + ".jpg"
+    cache_path = cache_dir / cache_key
+
+    if cache_path.exists():
+        return send_file(str(cache_path), mimetype='image/jpeg')
+
+    # Génération
+    try:
+        success = False
+        if ext in SUPPORTED_EXTENSIONS['images']:
+            with Image.open(path_str) as img:
+                img.thumbnail(THUMBNAIL_SIZE)
+                # Conversion en RGB pour le JPEG (cas des PNG/GIF avec transparence)
+                if img.mode != 'RGB':
+                    img = img.convert('RGB')
+                img.save(str(cache_path), "JPEG", quality=85)
+                success = True
+        
+        elif ext in SUPPORTED_EXTENSIONS['pdfs']:
+            dpi = thumb_cfg.get("pdf_dpi", 72)
+            pages = pdf2image.convert_from_path(path_str, first_page=1, last_page=1, dpi=dpi)
+            if pages:
+                pages[0].thumbnail(THUMBNAIL_SIZE)
+                pages[0].save(str(cache_path), "JPEG")
+                success = True
+                
+        elif ext in SUPPORTED_EXTENSIONS['videos']:
+            ss = thumb_cfg.get("video_frame_second", 5)
+            # ffmpeg -i path -ss 5 -vframes 1 -vf scale=200:200 cache_path
+            cmd = [
+                "ffmpeg", "-y", "-i", path_str, 
+                "-ss", str(ss), "-vframes", "1", 
+                "-vf", f"scale={THUMBNAIL_SIZE[0]}:{THUMBNAIL_SIZE[1]}:force_original_aspect_ratio=decrease",
+                str(cache_path)
+            ]
+            # On cherche ffmpeg dans le PATH
+            result = subprocess.run(cmd, capture_output=True, timeout=15)
+            if result.returncode == 0:
+                success = True
+
+        if success:
+            return send_file(str(cache_path), mimetype='image/jpeg')
+        else:
+            return jsonify({"error": "Échec de la génération"}), 500
+
+    except Exception as e:
+        return jsonify({"error": f"Erreur génération : {str(e)}"}), 500
 
 
-@app.route("/api/alerts/history")
-def api_alerts_history():
-    """Liste les derniers rapports d'alertes."""
-    alert_dir = PROJECT_ROOT / "reports" / "alerts"
-    if not alert_dir.exists():
-        return jsonify({"history": []})
-
-    history = []
-    for f in sorted(alert_dir.glob("alert_*.json"), reverse=True)[:20]:
+@app.route("/api/thumbnail/cache", methods=["DELETE"])
+def api_thumbnail_cache_purge():
+    config = load_config()
+    cache_dir = PROJECT_ROOT / config.get("thumbnails", {}).get("cache_dir", "reports/thumbnails")
+    if not cache_dir.exists():
+        return jsonify({"count": 0})
+    
+    count = 0
+    for f in cache_dir.glob("*.jpg"):
         try:
-            with open(f, "r", encoding="utf-8") as fp:
-                data = json.load(fp)
-                data["_filename"] = f.name
-                history.append(data)
-        except Exception:
+            f.unlink()
+            count += 1
+        except:
             continue
+    return jsonify({"count": count})
 
-    return jsonify({"history": history})
 
 
-@app.route("/api/config/alerts", methods=["PATCH"])
-def api_config_alerts_patch():
-    """
-    Met à jour les règles d'alerte dans config.yml.
-    Body JSON : { "rules": [{name, enabled, threshold, ...}] }
-    """
-    config_path_str = str(PROJECT_ROOT / "config.yml")
-    data = request.get_json(force=True)
-    updates = data.get("rules", [])
 
-    try:
-        with open(config_path_str, "r", encoding="utf-8") as f:
-            config = yaml.safe_load(f)
 
-        rules = config.get("alerts", {}).get("rules", [])
-        for update in updates:
-            for rule in rules:
-                if rule.get("name") == update.get("name"):
-                    if "enabled" in update:
-                        rule["enabled"] = update["enabled"]
-                    if "threshold_gb" in update:
-                        rule["threshold_gb"] = update["threshold_gb"]
-                    if "threshold" in update:
-                        rule["threshold"] = update["threshold"]
-                    if "days" in update:
-                        rule["days"] = update["days"]
-                    break
 
-        # Mise à jour de enabled global si fourni
-        if "enabled" in data:
-            config["alerts"]["enabled"] = data["enabled"]
 
-        with open(config_path_str, "w", encoding="utf-8") as f:
-            yaml.dump(config, f, allow_unicode=True, default_flow_style=False)
 
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+# Route /api/config/alerts supprimée (fonctionnalité retirée)
 
 
 # ──────────────────────────────────────────────

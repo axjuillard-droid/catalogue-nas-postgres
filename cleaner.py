@@ -226,7 +226,8 @@ def main():
     with open(config_path, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
 
-    es_url = config["elasticsearch"]["url"]
+    import os
+    es_url = os.environ.get("ES_URL", config["elasticsearch"]["url"])
     index_name = config["elasticsearch"]["index_name"]
 
     logger.info(f"Connexion à Elasticsearch : {es_url}")

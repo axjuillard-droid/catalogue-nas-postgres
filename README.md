@@ -12,7 +12,7 @@ Système d'indexation massive de métadonnées de fichiers vers **Elasticsearch*
 │                                                                    │
 │  ┌──────────────┐    ┌──────────────┐    ┌────────────────────┐   │
 │  │Elasticsearch │◄───│   Kibana     │    │  catalog-ui        │   │
-│  │  8.12.0      │    │ (avancé)     │    │  Flask + HTML SPA  │   │
+│  │  8.12.0      │    │ (avancé)     │    │  Flask + React/Vite│   │
 │  │  :9200       │    │  :5601       │    │  :5000             │   │
 │  └──────┬───────┘    └──────────────┘    └──────────┬─────────┘   │
 │         │ Volume persistant (es_data)                │             │
@@ -21,9 +21,9 @@ Système d'indexation massive de métadonnées de fichiers vers **Elasticsearch*
           │ helpers.bulk (paquets de 2000)             ▼
 ┌─────────┴────────────────────────────┐    Navigateur web
 │         indexer.py (Python)          │    http://localhost:5000
-│  - Lit config.yml                    │
+│  - Lit config.yml & scan_cache.db    │
 │  - Parcourt les sources (PC, NAS…)   │
-│  - Indexe les métadonnées dans ES    │
+│  - Indexe via scan incrémental SQLite│
 │  - Sauvegarde un snapshot JSON       │
 └─────────┬────────────────────────────┘
           │ os.scandir (lecture bas niveau)
@@ -40,9 +40,9 @@ Le système repose sur cinq piliers :
 
 1. **Infrastructure Docker** — Elasticsearch + Kibana + Interface web, isolés dans des containers, données persistées.
 2. **Configuration externe** — Toutes les sources, options et règles d'alerte dans `config.yml`.
-3. **Indexeur Python haute performance** — Parcours itératif (`os.scandir` + pile), envoi en masse (`helpers.bulk`), anti-doublons par `_id` stable, multi-threading par source, **snapshot automatique** à chaque run.
-4. **Interface web 6 onglets** — SPA vanilla JS, Chart.js, accessible sur `:5000`, sans dépendance frontend.
-5. **Scripts d'analyse** — `cleaner.py` (nettoyage), `alerter.py` (alertes), `migrate_add_tags.py` (migration).
+3. **Indexeur Python haute performance** — Scan incrémental intelligent via SQLite (`last_mtime`), éviter les redondances dans ES, purge automatique des suppressions, multi-threading, snapshot automatique.
+4. **Interface web Moderne** — Frontend React 18 + Vite JS (sans perte d'état grâce à Zustand), servant de superbes popovers de vignettes (Thumbnails inline).
+5. **Scripts d'analyse** — `cleaner.py` (nettoyage), `alerter.py` (alertes), etc.
 
 ---
 
@@ -186,17 +186,18 @@ Backend Flask — proxy léger vers Elasticsearch. Expose 13 endpoints :
 | `GET /api/alerts/history` | — | **[New]** Historique des 20 derniers rapports d'alertes |
 | `PATCH /api/config/alerts` | — | **[New]** Met à jour les seuils/états des règles dans `config.yml` |
 
-### `app/templates/index.html`
-Interface SPA **6 onglets** — vanilla JS + Chart.js, aucun framework frontend.
+### `app/frontend/` ⭐ nouveau
+Interface SPA développée avec **React 18 + Vite + Tailwind CSS**.
+Logique métier totalement découplée du backend python, avec state management asynchrone (React Query / Zustand). Intègre un endpoint Flask additionnel sur `/api/thumbnail` générant à la volée des miniatures d'images, de PDF et vidéos !
 
 | Onglet | Fonctionnalités |
 |---|---|
-| **📊 Dashboard** | Cartes de stats, graphiques en barres, dernier fichier modifié |
-| **🔍 Recherche** | Full-text fuzzy, filtres source/extension/tags, copie + ouverture de fichier, tags éditables, export CSV |
-| **⚖️ Fichiers lourds** | Top N par taille, filtrable par source, bouton ouvrir, tags, export CSV |
-| **🧹 Nettoyage** | Analyse dry-run, 5 catégories cliquables, sélection + suppression, export CSV |
-| **📈 Évolution** | Graphique Chart.js, filtres métrique/dimension/date, tableau delta couleur |
-| **🔔 Alertes** | Règles configurables avec toggles, test manuel, historique |
+| **📊 Dashboard** | Cartes de stats dynamiques, graphiques modernes (Recharts), dernier fichier modifié |
+| **🔍 Recherche** | Full-text, filtres (tags/sources), Thumbnails inline, export CSV |
+| **⚖️ Fichiers lourds** | Top N par taille, tags éditables sans rechargement, copie du chemin |
+| **🧹 Nettoyage** | Analyse asynchrone (doublons, vides...), sélection avec confirmations |
+| **📈 Évolution** | Courbes dynamiques interactives (Recharts), filtrables sur de multiples dimensions |
+| **🔔 Alertes** | Paramétrage en direct des compteurs/alertes, requêtes synchrones d'historisation |
 
 ### `reports/` ⭐ nouveau
 Dossier de rapports auto-générés :
@@ -209,18 +210,75 @@ reports/
 
 ---
 
-## 🚀 Démarrage Rapide
+## 🚀 Installation — One-liner PowerShell
 
-Voir **`utilisation.md`** pour le guide pas-à-pas complet.
+**Option 1 — Script automatique (recommandé pour les nouveaux arrivants)**
+
+```powershell
+# Télécharger et exécuter le script d'installation en une commande
+irm https://raw.githubusercontent.com/VOTRE_USER/VOTRE_REPO/main/install.ps1 | iex
+```
+
+Ce script va automatiquement :
+1. Vérifier que Docker Desktop est installé et en cours d'exécution
+2. Créer le dossier `C:\NasCatalog` (configurable)
+3. Télécharger `docker-compose.yml` depuis GitHub
+4. Créer un `config.yml` pré-configuré avec vos Documents comme source exemple
+5. Démarrer les containers Docker
+6. Attendre qu'Elasticsearch soit prêt (polling 120s)
+7. Ouvrir `http://localhost:5000` dans votre navigateur
+
+**Option 2 — Installation manuelle**
+
+```powershell
+# Cloner le repo
+git clone https://github.com/VOTRE_USER/VOTRE_REPO.git C:\NasCatalog
+cd C:\NasCatalog
+
+# Copier et personnaliser le fichier d'environnement
+Copy-Item .env.example .env
+notepad .env
+
+# Démarrer l'infrastructure
+docker compose up -d
+
+# Attendre ~60s qu'ES démarre, puis indexer
+python indexer.py
+```
 
 ### Pré-requis
 - **Docker Desktop** avec WSL2 activé (min. 4 Go RAM disponible)
 - **Python 3.9+** (pour les scripts locaux uniquement)
 - Librairies : `pip install "elasticsearch>=8.0,<9.0" pyyaml`
 
-### En résumé
+### Variables d'environnement (`.env`)
+
+Copiez `.env.example` → `.env` et personnalisez :
+
+| Variable | Défaut | Description |
+|---|---|---|
+| `APP_PORT` | `5000` | Port de l'interface web |
+| `ES_PORT` | `9200` | Port Elasticsearch |
+| `ES_INDEX` | `nas_catalog` | Nom de l'index ES |
+| `ES_HEAP_SIZE` | `2g` | Mémoire JVM Elasticsearch |
+| `FLASK_ENV` | `production` | `production` (gunicorn) ou `development` |
+| `DOCKERHUB_USERNAME` | `axjuillard` | Votre compte Docker Hub |
+
+### Kibana (optionnel)
+
+Kibana est désormais dans un **profil Docker optionnel** pour alléger le démarrage par défaut :
+
 ```powershell
-# 1. Démarrer toute l'infrastructure (ES + Kibana + Interface web)
+# Démarrer AVEC Kibana
+docker compose --profile kibana up -d
+
+# Sans Kibana (défaut)
+docker compose up -d
+```
+
+### En résumé (démarrage normal)
+```powershell
+# 1. Démarrer l'infrastructure
 docker compose up -d
 
 # 2. (Première fois uniquement) Migrer le mapping si l'index existait déjà
@@ -233,8 +291,27 @@ python indexer.py
 
 # 5. Consulter le catalogue
 #    Interface web  → http://localhost:5000  ⭐ recommandé
-#    Kibana avancé  → http://localhost:5601
+#    Kibana avancé  → http://localhost:5601  (si profil kibana activé)
 ```
+
+---
+
+## 🐳 Docker Hub & CI/CD
+
+L'image Docker est automatiquement buildée et publiée sur Docker Hub à chaque nouveau tag de version :
+
+```bash
+# Depuis votre machine de dev
+git tag v1.0.0
+git push origin v1.0.0
+# → GitHub Actions build et pousse nas-catalog:latest + nas-catalog:v1.0.0
+```
+
+**Secrets requis dans GitHub Actions :**
+- `DOCKERHUB_USERNAME` : votre nom d'utilisateur Docker Hub
+- `DOCKERHUB_TOKEN` : Personal Access Token Docker Hub (pas le mot de passe)
+
+L'image supporte les architectures **linux/amd64** (PC, serveur) et **linux/arm64** (NAS ARM, Raspberry Pi).
 
 ---
 
@@ -247,7 +324,13 @@ python indexer.py
 - [x] Tags manuels sur les fichiers (pills colorées + popover + filtre)
 - [x] Alertes configurables (alerter.py + onglet Alertes)
 - [x] Export de sélection en CSV (jusqu'à 50 000 fichiers)
-- [ ] Scan incrémental (ne réindexe que les fichiers modifiés depuis le dernier passage)
+- [x] **[Chantier 1]** Dockerfile multi-stage optimisé (non-root, healthcheck, gunicorn)
+- [x] **[Chantier 1]** Script `install.ps1` one-liner PowerShell
+- [x] **[Chantier 1]** GitHub Actions CI/CD → Docker Hub (multi-arch)
+- [x] **[Chantier 1]** Configuration `.env` + Kibana en profil optionnel
+- [x] **[Chantier 2]** Migration frontend React + Vite (remplacement SPA Vanilla JS)
+- [x] **[Chantier 3]** Scan incrémental (cache SQLite mtime — 10-100x plus rapide)
+- [x] **[Chantier 4]** Vignettes / aperçu inline (images, PDF, vidéos)
 - [ ] Dashboard Kibana préconfiguré (volumétrie par extension, par NAS, dans le temps)
 - [ ] Calcul MD5 du contenu optionnel (`calculate_hash: true`) pour dédup avancée
 - [ ] Activation xpack TLS + authentification pour déploiement NAS réel

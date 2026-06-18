@@ -1,0 +1,153 @@
+# ══════════════════════════════════════════════════════════════════════
+# GitHub Actions — Build & Push Docker Hub
+# Déclenchement : push d'un tag v*.*.* (ex: v1.0.0, v2.1.3)
+#
+# Secrets requis dans les paramètres du repo GitHub :
+#   DOCKERHUB_USERNAME : votre nom d'utilisateur Docker Hub
+#   DOCKERHUB_TOKEN    : Personal Access Token Docker Hub (pas le mot de passe !)
+#
+# Pour créer un token Docker Hub :
+#   https://hub.docker.com/settings/security → New Access Token
+# ══════════════════════════════════════════════════════════════════════
+
+name: Build & Push Docker Image
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'  # Déclenche sur : v1.0.0, v2.1.0, v1.2.3-beta1…
+
+  # Permet de déclencher manuellement depuis l'onglet Actions
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag de version à construire (ex: v1.0.0)'
+        required: false
+        default: 'manual'
+
+env:
+  # Nom de l'image sur Docker Hub
+  IMAGE_NAME: nas-catalog
+
+jobs:
+  build-and-push:
+    name: Build & Push to Docker Hub
+    runs-on: ubuntu-latest
+
+    steps:
+      # ────────────────────────────────────────────────────────────
+      # 1. Checkout du code source
+      # ────────────────────────────────────────────────────────────
+      - name: 📥 Checkout repository
+        uses: actions/checkout@v4
+
+      # ────────────────────────────────────────────────────────────
+      # 2. Extraction des métadonnées pour les tags Docker
+      #    Génère automatiquement :
+      #    - nas-catalog:latest
+      #    - nas-catalog:v1.0.0
+      #    - nas-catalog:1.0.0
+      #    - nas-catalog:1.0
+      # ────────────────────────────────────────────────────────────
+      - name: 🏷️  Extract Docker metadata (tags & labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
+          tags: |
+            # Tag v1.0.0 → 1.0.0, 1.0, 1, latest
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            # Tag "latest" sur le tag le plus récent
+            type=raw,value=latest,enable={{is_default_branch}}
+            # Tag manuel (workflow_dispatch)
+            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' }}
+          labels: |
+            org.opencontainers.image.title=NAS Catalog
+            org.opencontainers.image.description=Catalogue Multi-NAS - Interface web Flask + Elasticsearch
+            org.opencontainers.image.vendor=NAS Catalog Team
+
+      # ────────────────────────────────────────────────────────────
+      # 3. Configuration de QEMU pour le build multi-architecture
+      #    (AMD64 + ARM64 pour compatibilité NAS ARM)
+      # ────────────────────────────────────────────────────────────
+      - name: 🔧 Set up QEMU (multi-arch support)
+        uses: docker/setup-qemu-action@v3
+
+      # ────────────────────────────────────────────────────────────
+      # 4. Configuration de Docker Buildx
+      # ────────────────────────────────────────────────────────────
+      - name: 🔧 Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # ────────────────────────────────────────────────────────────
+      # 5. Connexion à Docker Hub
+      # ────────────────────────────────────────────────────────────
+      - name: 🔐 Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # ────────────────────────────────────────────────────────────
+      # 6. Build et Push de l'image
+      #    - Context : ./app/ (contient Dockerfile + requirements.txt + app.py)
+      #    - Platforms : linux/amd64 (PC/serveur) + linux/arm64 (NAS ARM)
+      #    - Cache : GitHub Actions cache pour accélérer les builds
+      # ────────────────────────────────────────────────────────────
+      - name: 🐳 Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          dockerfile: ./app/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Cache entre les builds pour accélérer
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # Build args (optionnel — pour injecter la version dans l'image)
+          build-args: |
+            BUILD_DATE=${{ github.event.repository.updated_at }}
+            VCS_REF=${{ github.sha }}
+            VERSION=${{ github.ref_name }}
+
+      # ────────────────────────────────────────────────────────────
+      # 7. Résumé du build
+      # ────────────────────────────────────────────────────────────
+      - name: 📊 Build summary
+        run: |
+          echo "## ✅ Docker image built and pushed successfully!" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Image tags pushed:**" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Platforms:** linux/amd64, linux/arm64" >> $GITHUB_STEP_SUMMARY
+          echo "**Trigger:** ${{ github.event_name }} — ${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY
+
+  # ──────────────────────────────────────────────────────────────────
+  # Job optionnel : mise à jour de la description Docker Hub
+  # (nécessite le secret DOCKERHUB_TOKEN avec les permissions "write")
+  # ──────────────────────────────────────────────────────────────────
+  update-dockerhub-description:
+    name: Update Docker Hub Description
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: success()
+
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@v4
+
+      - name: 📝 Update Docker Hub description from README
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
+          readme-filepath: ./README.md
+          short-description: "Catalogue Multi-NAS — Interface web Flask + Elasticsearch pour l'indexation de métadonnées fichiers"

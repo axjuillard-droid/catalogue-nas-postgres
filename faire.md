@@ -1,40 +1,31 @@
-# ✅ Installation — Catalogue NAS
+# ⚡ Démarrage Rapide — Catalogue Multi-NAS
 
-## 1. Pré-requis
-- Installer **Docker Desktop** (avec WSL2 activé)
-- Installer **Python 3.9+**
-- Cloner / copier ce dossier sur la machine
+## Option 1 : L'Installation Express (Recommandée)
+Lancez simplement ce script depuis un terminal **PowerShell**. Il gère la création des dossiers, configure les sources, lance Docker, attend la base de données et ouvre directement votre navigateur :
+```powershell
+.\install.ps1
+```
 
-## 2. Dépendances Python
+---
+
+## Option 2 : L'Installation Classique (En 4 étapes)
+
+**1. Démarrer l'infrastructure Docker**
+```powershell
+docker compose up -d
+```
+
+**2. Installer les paquets locaux**
+*(L'interface tourne sous Docker, mais les indexeurs tournent sur votre PC)*
 ```powershell
 pip install "elasticsearch>=8.0,<9.0" pyyaml
 ```
 
-## 3. Configurer les sources
-Ouvrir `config.yml` et renseigner les dossiers à scanner :
-```yaml
-nas_sources:
-  - path: "C:/Users/VotreNom/Documents"
-    label: "PC_LOCAL"
-```
-> ⚠️ Utiliser `/` dans les chemins, jamais `\`
-> **Remplacer le chemin par vos propres dossiers avant de lancer l'indexation.**
-
-## 4. Démarrer Docker
-```powershell
-docker compose up -d
-```
-Attendre ~30 secondes qu'Elasticsearch soit prêt (statut `yellow` ou `green`).
-
-## 5. Indexer les fichiers
+**3. Lancer l'indexation**
+Ouvrez le fichier `config.yml` pour y définir vos dossiers à scanner (⚠️ *Utilisez des slash `/` et non des antislash `\`!*) puis lancez :
 ```powershell
 python indexer.py
 ```
+*(Grâce au nouveau cache intelligent, vous pouvez relancer cette commande à volonté, l'indexation ne scannera que les nouveaux fichiers).*
 
-## 6. (Première fois uniquement) Migrer le mapping
-```powershell
-python migrate_add_tags.py
-```
-
-## 7. Ouvrir l'interface
-👉 **http://localhost:5000**
+**👉 Ouvrez enfin l'interface web : [http://localhost:5000](http://localhost:5000)**

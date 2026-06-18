@@ -4,36 +4,27 @@ elasticsearch:
   chunk_size: 2000
 
 nas_sources:
+  - path: "C:/Users/axjui/Dropbox/rekordbox"
+    label: "reko rekordbox"
   - path: "C:/Users/axjui/Downloads"
-    label: "Telechargements"
+    label: "download"
+  - path : "C:/Users/axjui/Dropbox/PC/Documents"
+    label: "documents"
+
 
 options:
   calculate_hash: false # Désactivé par défaut pour la vitesse
   scan_threads: 4
 
-alerts:
+
+incremental:
   enabled: true
-  email:
-    smtp_host: "smtp.gmail.com"
-    smtp_port: 587
-    smtp_user: ""
-    smtp_password: ""
-    recipient: ""
-  rules:
-    - name: "Volume total dépasse seuil"
-      type: "total_size_threshold"
-      threshold_gb: 500
-      enabled: true
-    - name: "Trop de fichiers parasites"
-      type: "junk_count_threshold"
-      extensions: [".tmp", ".log", ".bak"]
-      threshold: 1000
-      enabled: true
-    - name: "Aucune modification détectée"
-      type: "no_recent_files"
-      days: 30
-      enabled: true
-    - name: "Fichier très lourd apparu"
-      type: "large_file_appeared"
-      threshold_gb: 10
-      enabled: true
+  cache_path: "reports/scan_cache.db"
+  cleanup_deleted: true
+
+thumbnails:
+  enabled: false
+  cache_dir: "reports/thumbnails"
+  max_file_size_mb: 500      # Ne pas générer pour les fichiers > 500 Mo
+  pdf_dpi: 72                # Résolution pour les PDFs (72 = rapide, 150 = qualité)
+  video_frame_second: 5      # Seconde de la vidéo à capturer
