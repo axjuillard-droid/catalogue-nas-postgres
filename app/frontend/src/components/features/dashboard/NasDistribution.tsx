@@ -23,7 +23,7 @@ export const NasDistribution = ({ data }: { data: NasStat[] }) => {
   return (
     <Card className="p-6">
       <div className="text-sm font-semibold text-text2 uppercase tracking-wider mb-5 flex items-center gap-2">
-        🖧 Répartition par NAS
+        📁 Répartition par Source
       </div>
       <div className="flex flex-col gap-2.5">
         {data.length === 0 && <p className="text-text3 text-sm">Aucune donnée</p>}
@@ -31,7 +31,7 @@ export const NasDistribution = ({ data }: { data: NasStat[] }) => {
           <div key={nas.key}>
             <div className="flex justify-between items-baseline mb-1">
               <span className="text-sm font-jetbrains text-text">
-                🖧 {nas.key}
+                📁 {nas.key}
               </span>
               <span className="text-[0.72rem] text-text3">
                 {nas.count.toLocaleString('fr-FR')} fichiers · {fmt(nas.size)}

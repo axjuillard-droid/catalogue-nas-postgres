@@ -43,7 +43,7 @@ export const StatsCards = ({ data }: { data: StatsResponse }) => {
       </Card>
 
       <Card className="p-5">
-        <div className="text-xs text-text3 uppercase tracking-widest mb-2 font-medium">Sources NAS</div>
+        <div className="text-xs text-text3 uppercase tracking-widest mb-2 font-medium">Sources</div>
         <div className="text-3xl font-bold tracking-tight">{data.by_nas.length}</div>
         <Search className="absolute top-4 right-4 w-6 h-6 text-text opacity-25" />
       </Card>

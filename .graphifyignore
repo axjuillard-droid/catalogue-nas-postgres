@@ -1,0 +1,19 @@
+# Ignorer les dossiers de dépendances (ultra lourd !)
+node_modules/
+venv/
+.venv/
+env/
+
+# Ignorer les fichiers de build/compilation
+build/
+dist/
+
+# Ignorer les documentations à la racine
+*.md
+*.txt
+*.yml
+*.yaml
+*.html
+
+# Ignorer les rapports générés (contenant du JSON volumineux)
+reports/

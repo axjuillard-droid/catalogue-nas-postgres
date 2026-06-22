@@ -142,4 +142,102 @@ Le **Chantier 4** est terminé ! Le catalogue est désormais visuel, permettant 
 
 ---
 
+---
 
+# Rapport de la Phase 1 — Migration PostgreSQL (Pivot)
+
+La **Phase 1** du pivot architectural de l'application a été réalisée avec succès. Le backend et l'indexeur ont été entièrement migrés d'Elasticsearch vers PostgreSQL.
+
+## Ce qui a été implémenté
+
+1. **Module centralisé de Base de Données (`db.py`) :**
+   - Création du script de connexion et d'initialisation automatique du schéma SQL.
+   - Table `files` créée avec des index optimisés sur le chemin complet (`chemin_complet`), la recherche textuelle (`nom_fichier`, `extension`, `nas_origine`), et les étiquettes (`tags` de type array avec index GIN).
+
+2. **Indexeur PostgreSQL Haute Performance (`indexer.py`) :**
+   - Chargement du cache du NAS cible en mémoire vive (RAM) au démarrage du scan pour minimiser les requêtes SQL individuelles.
+   - Utilisation de la clause SQL standard `INSERT ... ON CONFLICT (id) DO UPDATE` pour la gestion native du scan incrémental.
+   - Purge automatique des miniatures orphelines du disque dur (`reports/thumbnails/*.jpg`) à la fin du scan pour les fichiers physiques ayant disparu.
+   - Élimination complète de la base de cache SQLite intermédiaire.
+
+3. **Backend Flask (`app/app.py`) :**
+   - Traduction des requêtes Elasticsearch en SQL natif optimisé (recherche floue, comptages, tris).
+   - Utilisation de **curseurs serveurs PostgreSQL** via `fetchmany` pour le streaming à mémoire constante de l'export CSV (jusqu'à 50 000 lignes) sans surcharger la RAM du serveur Flask.
+   - **Génération de vignettes asynchrone** : Implémentation d'un `ThreadPoolExecutor` (max 2 workers) avec locks par fichier pour traiter Pillow et pdf2image de manière asynchrone sans bloquer les workers Flask/Gunicorn.
+   - **Suppression définitive du support vidéo** : Suppression de FFmpeg et désactivation complète des tentatives d'aperçu de vidéos.
+
+4. **Détections et Alertes (`cleaner.py` & `alerter.py`) :**
+   - Réécriture des scripts d'analyse pour exécuter leurs calculs sur PostgreSQL.
+   - Utilisation de fonctions de fenêtrage SQL (`COUNT(*) OVER(PARTITION BY...)`) dans `cleaner.py` pour détecter instantanément les doublons en une seule requête.
+
+5. **Dépendances (`app/requirements.txt`) :**
+   - Remplacement de la dépendance `elasticsearch` par `psycopg2-binary`.
+
+---
+
+# Rapport de la Phase 2 — Injection CSV & Scan Interactif (Pivot)
+
+La **Phase 2** a été réalisée avec succès. L'application intègre désormais des fonctionnalités dynamiques pour alimenter la base de données en direct depuis l'interface web.
+
+## Ce qui a été implémenté
+
+1. **Scan interactif en tâche de fond (`POST /api/scan/run` & `GET /api/scan/status`) :**
+   - L'indexeur Python (`indexer.py`) a été doté d'une interface de rappel (callback de progression).
+   - Flask peut maintenant lancer le catalogage d'une source NAS/PC dans un thread en arrière-plan.
+   - Les modifications sont écrites en temps réel dans le fichier `config.yml` pour persister la source configurée.
+   - L'état d'avancement du scan (nombre de fichiers traités, statut courant, erreurs éventuelles) est stocké globalement et exposé via un endpoint de statut interrogé par polling.
+
+2. **Importation de données CSV (`POST /api/import/csv`) :**
+   - Nouvel endpoint Flask capable de recevoir un fichier CSV structuré contenant des inventaires de fichiers.
+   - Hachage et dédoublonnage automatique en SQL à la volée (`ON CONFLICT DO UPDATE`) avec gestion de lot (batchs de 1 000 lignes) pour des performances d'insertion maximales.
+   - Détection automatique de l'extension de fichier si non fournie.
+
+3. **Intégration d'API frontend (`app/frontend/src/api/scan.ts`) :**
+   - Wrapper d'API typé en TypeScript pour appeler les nouveaux endpoints et gérer le téléversement de fichiers multipart (`FormData`).
+
+4. **Onglet de configuration et de contrôle React (`ConfigTab.tsx`) :**
+   - **Formulaire de scan** : Permet de saisir le chemin absolu et le label de la source, avec option de rescan complet. Affiche une vue de chargement interactive en temps réel pendant que le scanneur tourne.
+   - **Formulaire d'import CSV** : Zone de glisser-déposer de fichier CSV soignée avec vérification des colonnes requises et affichage des messages de confirmation du nombre de fichiers injectés.
+   - **Mise à jour du Layout** : Ajout de l'onglet de Configuration (`⚙️ Scan & Import`) et mise à jour de l'indicateur d'état vers "PostgreSQL connecté".
+
+---
+
+# Rapport de la Phase 3 — Compilation en Exécutable (.exe)
+
+La **Phase 3** (dernière phase du chantier) a été menée à bien. L'application est maintenant entièrement packagée dans un unique fichier exécutable Windows autonome (`dist/nas_catalog.exe`) capable de se connecter à votre base de données PostgreSQL réseau et d'être configuré directement depuis son interface web.
+
+## Ce qui a été implémenté
+
+1. **Compilation autonome avec PyInstaller (`nas_catalog.exe`) :**
+   - Création du fichier `app/__init__.py` pour transformer le répertoire de l'application en un véritable package Python, permettant à PyInstaller de mapper correctement la structure d'imports.
+   - Résolution automatique des dépendances DLL en forçant la recherche de DLL critiques d'Anaconda (comme `ffi.dll` et les librairies OpenSSL) en modifiant temporairement la variable d'environnement `PATH` lors de la compilation.
+   - Intégration de la structure React buildée (`app/static/dist/`) directement à l'intérieur du fichier exécutable unique via l'argument `--add-data`.
+
+2. **Refactorisation In-Process (Sans Python requis sur la machine cible) :**
+   - Réécriture de l'exécution du nettoyage (`cleaner.py`). Auparavant lancé comme sous-processus via `subprocess.run(["python", ...])`, la logique a été restructurée dans un module réutilisable `run_cleaner` et directement importée et exécutée en interne par Flask.
+   - Cela supprime tout besoin d'avoir un interpréteur Python configuré sur la machine de destination.
+
+3. **Résolution Dynamique des Chemins au Runtime :**
+   - Mise à jour de `app/start.py` pour détecter s'il s'exécute de façon autonome (`sys.frozen`).
+   - Si l'application tourne dans l'exécutable, le répertoire racine (`PROJECT_ROOT`) est configuré pour être le répertoire contenant le fichier `.exe` lui-même. Cela garantit que les rapports, les fichiers d'historique de scan, les snapshots et le fichier `config.yml` sont écrits de manière persistante à côté du programme, et non dans le dossier d'extraction temporaire de PyInstaller (`_MEIPASS`).
+
+4. **Robustesse et Gestion Automatique de la Config :**
+   - Si le fichier `config.yml` n'existe pas lors du démarrage de `nas_catalog.exe`, un fichier par défaut sain est automatiquement généré à côté du fichier exécutable.
+   - Remplacement de tous les caractères Unicode et icônes (comme `✓` ou `⚠️`) par des équivalents ASCII (comme `[OK]` ou `[WARNING]`) dans les impressions consoles pour éviter les crashs de démarrage liés aux limitations d'encodage par défaut des terminaux Windows (`cp1252`).
+
+## Plan de vérification et Tests effectués
+
+Nous avons simulé un environnement utilisateur réel de bout en bout :
+1. **Initialisation de la base** : Démarrage d'un conteneur PostgreSQL (`postgis/postgis:16-3.4`) sur le port local `5432` avec la base `nas_catalog`.
+2. **Lancement de l'exécutable** : Démarrage en tâche de fond de `dist/nas_catalog.exe`.
+   - L'exécutable a créé son fichier `config.yml` automatiquement.
+   - Il a établi la connexion avec PostgreSQL et a généré avec succès toutes les tables (schéma SQL de la table `files`, index textuels et GIN).
+   - Le serveur local s'est lancé sur le port `5000`.
+3. **Validation de l'interface** : Utilisation d'un subagent de navigation web automatisé.
+   - Accès à `http://localhost:5000` (interface React chargée et affichage des statistiques à `0`).
+   - Navigation vers l'onglet **Scan & Import**.
+   - Lancement d'un scan du sous-dossier `tests/` sous le label `local-test`.
+   - Le scan a calculé les deltas (4 nouveaux fichiers) et les a insérés dans PostgreSQL.
+   - Les statistiques du tableau de bord se sont mises à jour en direct (4 fichiers, 10 Ko).
+   - Les fichiers scannés (`test_thumbnails.py`, `test_incremental.py`, etc.) ont été recherchés et trouvés avec succès dans l'onglet **Recherche**.
+   - Le snapshot de scan s'est écrit correctement dans le dossier de rapports à côté de l'exécutable.

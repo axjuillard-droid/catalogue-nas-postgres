@@ -24,3 +24,22 @@
   ::-webkit-scrollbar-thumb { background: theme('colors.border2'); border-radius: 99px; }
   ::-webkit-scrollbar-thumb:hover { background: theme('colors.text3'); }
 }
+
+@keyframes progress-slide {
+  0% { left: -30%; width: 30%; }
+  50% { width: 40%; }
+  100% { left: 110%; width: 30%; }
+}
+
+.animate-progress-slide {
+  animation: progress-slide 1.8s ease-in-out infinite;
+}
+
+@keyframes radar-sweep {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+.animate-radar-sweep {
+  animation: radar-sweep 4s linear infinite;
+}

@@ -3,8 +3,9 @@ import { useQuery } from '@tanstack/react-query';
 import { fetchHeaviest } from '../../../api/files';
 import { useSources } from '../../../hooks/useSearch';
 import { Spinner } from '../../ui/Spinner';
-import { Copy, FolderOpen, Download } from 'lucide-react';
+import { Copy, Download } from 'lucide-react';
 import { TagPill } from '../search/TagEditor';
+import { FileRecord } from '../../../types';
 
 const extIcon = (ext?: string) => {
   const e = ext?.toLowerCase();
@@ -19,6 +20,46 @@ const fmtSize = (n?: number) => {
   if (n >= 1e6) return (n / 1e6).toFixed(1) + ' Mo';
   if (n >= 1e3) return (n / 1e3).toFixed(0) + ' Ko';
   return n + ' o';
+};
+
+const HeavyFileRow = ({ f, index }: { f: FileRecord; index: number }) => {
+  const [isNameExpanded, setIsNameExpanded] = useState(false);
+  const [isPathExpanded, setIsPathExpanded] = useState(false);
+
+  return (
+    <div className="flex items-center gap-3 p-3 px-4 bg-surface border border-border rounded-radius hover:bg-surface2 hover:border-border2 hover:translate-x-1 transition-all group">
+      <div className="text-[0.75rem] font-bold text-text3 w-6 text-right">#{index + 1}</div>
+      <div className="flex-1 min-w-0">
+        <div 
+          onClick={() => setIsNameExpanded(!isNameExpanded)}
+          className={`font-medium cursor-pointer transition-all hover:text-accent text-[0.95rem] ${isNameExpanded ? 'break-all' : 'truncate'}`}
+          title={isNameExpanded ? "Cliquez pour réduire" : f.nom_fichier}
+        >
+          {extIcon(f.extension)} {f.nom_fichier}
+        </div>
+        <div 
+          onClick={() => setIsPathExpanded(!isPathExpanded)}
+          className={`text-[0.72rem] text-text3 cursor-pointer transition-all hover:text-text2 font-jetbrains mt-0.5 ${isPathExpanded ? 'break-all' : 'truncate'}`}
+          title={isPathExpanded ? "Cliquez pour réduire" : f.chemin_complet}
+        >
+          {f.chemin_complet}
+        </div>
+        {f.tags && f.tags.length > 0 && (
+          <div className="flex flex-wrap gap-1 mt-1.5">
+            {f.tags.map(t => <TagPill key={t} tag={t} />)}
+          </div>
+        )}
+      </div>
+      <span className="inline-block px-2 py-0.5 rounded-full text-[0.68rem] font-semibold bg-[rgba(167,139,250,0.15)] text-accent2 mr-2 border border-[rgba(167,139,250,0.3)]">
+        {f.nas_origine || '?'}
+      </span>
+      <div className="text-[0.9rem] font-bold text-accent whitespace-nowrap min-w-[70px] text-right">{fmtSize(f.taille)}</div>
+      
+      <button onClick={() => navigator.clipboard.writeText(f.chemin_complet)} className="opacity-0 group-hover:opacity-100 p-1.5 rounded bg-surface border border-border text-text3 hover:text-text transition-all" title="Copier le chemin">
+        <Copy className="w-4 h-4" />
+      </button>
+    </div>
+  );
 };
 
 export const HeavyFilesTab = () => {
@@ -88,29 +129,7 @@ export const HeavyFilesTab = () => {
         )}
 
         {data?.map((f, i) => (
-          <div key={f.id} className="flex items-center gap-3 p-3 px-4 bg-surface border border-border rounded-radius hover:bg-surface2 hover:border-border2 hover:translate-x-1 transition-all group">
-            <div className="text-[0.75rem] font-bold text-text3 w-6 text-right">#{i + 1}</div>
-            <div className="flex-1 min-w-0">
-              <div className="font-medium truncate text-[0.95rem]">{extIcon(f.extension)} {f.nom_fichier}</div>
-              <div className="text-[0.72rem] text-text3 truncate font-jetbrains mt-0.5">{f.chemin_complet}</div>
-              {f.tags && f.tags.length > 0 && (
-                <div className="flex flex-wrap gap-1 mt-1.5">
-                  {f.tags.map(t => <TagPill key={t} tag={t} />)}
-                </div>
-              )}
-            </div>
-            <span className="inline-block px-2 py-0.5 rounded-full text-[0.68rem] font-semibold bg-[rgba(167,139,250,0.15)] text-accent2 mr-2 border border-[rgba(167,139,250,0.3)]">
-              {f.nas_origine || '?'}
-            </span>
-            <div className="text-[0.9rem] font-bold text-accent whitespace-nowrap min-w-[70px] text-right">{fmtSize(f.taille)}</div>
-            
-            <button onClick={() => navigator.clipboard.writeText(f.chemin_complet)} className="opacity-0 group-hover:opacity-100 p-1.5 rounded bg-surface border border-border text-text3 hover:text-text transition-all" title="Copier le chemin">
-              <Copy className="w-4 h-4" />
-            </button>
-            <a href={`file:///${(f.chemin_complet || '').replace(/\\/g, '/').split('/').map((p,idx)=>idx===0?p:encodeURIComponent(p)).join('/')}`} target="_blank" rel="noreferrer" className="opacity-0 group-hover:opacity-100 p-1.5 rounded bg-surface border border-border text-accent transition-all" title="Ouvrir le fichier locally">
-              <FolderOpen className="w-4 h-4" />
-            </a>
-          </div>
+          <HeavyFileRow key={f.id} f={f} index={i} />
         ))}
       </div>
     </div>

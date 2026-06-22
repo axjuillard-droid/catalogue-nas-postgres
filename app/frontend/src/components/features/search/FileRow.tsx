@@ -1,9 +1,7 @@
 import { useState } from 'react';
 import { FileRecord } from '../../../types';
 import { TagPill, TagEditor } from './TagEditor';
-import { Copy, FolderOpen } from 'lucide-react';
-import { ThumbnailPreview } from './ThumbnailPreview';
-
+import { Copy, File, FileText, Image, Video, Table, Archive, Code2, Music } from 'lucide-react';
 
 const fmtDate = (d?: string) => {
   if (!d) return '—';
@@ -19,10 +17,24 @@ const fmtSize = (n?: number) => {
   return n + ' o';
 };
 
+const getFileIcon = (ext?: string) => {
+  const e = (ext || '').toLowerCase().replace(/^\./, '');
+  const props = { className: "w-4 h-4", strokeWidth: 1.5 };
+  if (['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp'].includes(e)) return <Image {...props} className="text-accent" />;
+  if (e === 'pdf') return <FileText {...props} className="text-danger" />;
+  if (['mp4', 'avi', 'mkv', 'mov', 'wmv'].includes(e)) return <Video {...props} className="text-purple-400" />;
+  if (['xls', 'xlsx', 'csv'].includes(e)) return <Table {...props} className="text-green-400" />;
+  if (['doc', 'docx'].includes(e)) return <FileText {...props} className="text-blue-400" />;
+  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(e)) return <Archive {...props} className="text-yellow-400" />;
+  if (['js', 'ts', 'tsx', 'jsx', 'py', 'html', 'css', 'json', 'yml', 'yaml', 'sql'].includes(e)) return <Code2 {...props} className="text-text3" />;
+  if (['mp3', 'wav', 'flac'].includes(e)) return <Music {...props} className="text-pink-400" />;
+  return <File {...props} className="text-text3" />;
+};
+
 export const FileRow = ({ file }: { file: FileRecord }) => {
   const [editorOpen, setEditorOpen] = useState(false);
-
-  const fileLink = `file:///${(file.chemin_complet || '').replace(/\\/g, '/').split('/').map((part, i) => i === 0 ? part : encodeURIComponent(part)).join('/')}`;
+  const [isNameExpanded, setIsNameExpanded] = useState(false);
+  const [isPathExpanded, setIsPathExpanded] = useState(false);
 
   const handleCopy = () => {
     navigator.clipboard.writeText(file.chemin_complet || '');
@@ -32,8 +44,14 @@ export const FileRow = ({ file }: { file: FileRecord }) => {
     <tr className="border-b border-border hover:bg-surface transition-colors group">
       <td className="p-3">
         <div className="flex items-center gap-2">
-          <ThumbnailPreview filePath={file.chemin_complet} extension={file.extension} />
-          <span title={file.nom_fichier} className="font-medium max-w-[240px] truncate text-[0.85rem]">
+          <div className="flex items-center justify-center w-6 h-6 rounded bg-surface2 border border-border/50 shrink-0">
+            {getFileIcon(file.extension)}
+          </div>
+          <span 
+            onClick={() => setIsNameExpanded(!isNameExpanded)}
+            className={`font-medium cursor-pointer transition-all hover:text-accent ${isNameExpanded ? 'break-all' : 'truncate max-w-[240px] block'} text-[0.85rem]`}
+            title={isNameExpanded ? "Cliquez pour réduire" : file.nom_fichier}
+          >
             {file.nom_fichier}
           </span>
         </div>
@@ -41,15 +59,16 @@ export const FileRow = ({ file }: { file: FileRecord }) => {
 
       <td className="p-3">
         <div className="flex items-center gap-2">
-          <span className="truncate max-w-[320px] text-[0.78rem] text-text3 font-jetbrains hover:text-text2" title={file.chemin_complet}>
+          <span 
+            onClick={() => setIsPathExpanded(!isPathExpanded)}
+            className={`cursor-pointer transition-all hover:text-text2 font-jetbrains ${isPathExpanded ? 'break-all' : 'truncate max-w-[320px] block'} text-[0.78rem] text-text3`}
+            title={isPathExpanded ? "Cliquez pour réduire" : file.chemin_complet}
+          >
             {file.chemin_complet}
           </span>
           <button onClick={handleCopy} className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-surface2 text-text3 hover:text-text transition-all" title="Copier le chemin">
             <Copy className="w-3.5 h-3.5" />
           </button>
-          <a href={fileLink} target="_blank" rel="noreferrer" className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-surface2 text-accent transition-all" title="Ouvrir le fichier">
-            <FolderOpen className="w-3.5 h-3.5" />
-          </a>
         </div>
       </td>
       <td className="p-3">

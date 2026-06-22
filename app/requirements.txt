@@ -6,16 +6,9 @@
 flask>=3.0,<4.0
 gunicorn>=21.0,<23.0          # Serveur de production WSGI
 
-# ── Elasticsearch ───────────────────────────────────────
-elasticsearch>=8.0,<9.0
-
-# ── Configuration ───────────────────────────────────────
-pyyaml>=6.0
+# ── PostgreSQL ──────────────────────────────────────────
+psycopg2-binary>=2.9.0
 
 # ── Scheduler (tâches périodiques futures) ───────────────
-APScheduler>=3.10,<4.0
-
-# ── Génération de thumbnails (Chantier 4) ───────────────
-Pillow>=10.0.0               # Images : JPG, PNG, GIF, WebP, TIFF…
-pdf2image>=1.16.0             # PDFs → JPEG (nécessite poppler-utils système)
-# Note : ffmpeg est géré comme binaire système dans le Dockerfile
+# (Désactivé suite aux contraintes SSI de l'aéronavale)
+# APScheduler>=3.10,<4.0

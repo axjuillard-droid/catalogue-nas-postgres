@@ -1,0 +1,39 @@
+# ══════════════════════════════════════════════════════════════════════
+# Catalogue NAS — docker-compose.dev.yml
+# Environnement de test local : PostgreSQL uniquement
+# Image : postgres (officielle Docker Hub, identique au container nas-postgres)
+#
+# USAGE :
+#   docker compose -f docker-compose.dev.yml up -d
+#   docker compose -f docker-compose.dev.yml down
+#   docker compose -f docker-compose.dev.yml down -v   # (supprime aussi les données)
+# ══════════════════════════════════════════════════════════════════════
+
+services:
+
+  # ────────────────────────────────────────────────────────────────
+  # PostgreSQL — Base de données de test
+  # Mêmes paramètres que le container nas-postgres existant
+  # ────────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres
+    container_name: nas-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nas_catalog}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg_dev_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+volumes:
+  pg_dev_data:
+    driver: local

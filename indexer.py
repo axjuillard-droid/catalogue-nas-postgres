@@ -1,16 +1,22 @@
 import os
 import sys
 import json
-import yaml
 import hashlib
 import logging
-import sqlite3
 import argparse
 import time
 from datetime import datetime
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from elasticsearch import Elasticsearch, helpers
+import psycopg2
+from psycopg2.extras import execute_values
+
+# Importer le module de connexion db
+from db import (
+    get_db_connection, init_db, get_project_root,
+    get_all_sources, upsert_source, update_source_stats,
+    get_app_config
+)
 
 # Setup Logging
 logging.basicConfig(
@@ -19,21 +25,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger("NAS_CATALOG")
 
+
 def get_file_owner(full_path: str, stats) -> str:
     """
-    Récupère le propriétaire du fichier de manière cross-platform.
+    Récupère le propriétaire réel du fichier via l'API Windows Security (ctypes).
+    - Windows 10 : GetFileSecurity + LookupAccountSid — appel direct sans pywin32 ni subprocess.
+    - Linux/macOS : résolution via pwd + st_uid.
+    - Fallback silencieux sur toute erreur (accès refusé, fichier réseau, SID inconnu).
     """
     if sys.platform == "win32":
-        try:
-            import win32security
-            sd = win32security.GetFileSecurity(
-                full_path, win32security.OWNER_SECURITY_INFORMATION
-            )
-            owner_sid = sd.GetSecurityDescriptorOwner()
-            name, domain, _ = win32security.LookupAccountSid(None, owner_sid)
-            return f"{domain}\\{name}"
-        except Exception:
-            return "unknown"
+        return _get_owner_windows(full_path)
     else:
         try:
             import pwd
@@ -41,223 +42,125 @@ def get_file_owner(full_path: str, stats) -> str:
         except Exception:
             return str(stats.st_uid)
 
-class DataCataloger:
-    def __init__(self, config_path="config.yml", args=None):
-        self.args = args or argparse.Namespace(full_rescan=False, source=None, dry_run=False, recreate_index=False)
-        with open(config_path, 'r', encoding='utf-8') as f:
-            self.config = yaml.safe_load(f)
 
-        self.validate_sources()
+def _get_owner_windows(full_path: str) -> str:
+    """
+    Résolution du propriétaire fichier via ctypes + Windows Security API.
+    Equivalent à win32security sans la dépendance pywin32.
+    """
+    try:
+        import ctypes
+        import ctypes.wintypes as wintypes
 
-        es_cfg = self.config['elasticsearch']
-        self.es = Elasticsearch(
-            es_cfg['url'],
-            max_retries=10,
-            retry_on_timeout=True,
-            request_timeout=30
+        advapi32 = ctypes.windll.advapi32
+
+        OWNER_SECURITY_INFORMATION = 0x00000001
+
+        # Étape 1 : déterminer la taille du Security Descriptor
+        needed = wintypes.DWORD(0)
+        advapi32.GetFileSecurityW(
+            ctypes.c_wchar_p(full_path),
+            OWNER_SECURITY_INFORMATION,
+            None,
+            0,
+            ctypes.byref(needed)
         )
-        self.index_name = es_cfg['index_name']
-        self.chunk_size = es_cfg.get('chunk_size', 2000)
-        self.options = self.config.get('options', {})
-        self.scan_threads = self.options.get('scan_threads', 1)
-        
-        self.incremental_cfg = self.config.get('incremental', {
-            'enabled': True,
-            'cache_path': "reports/scan_cache.db",
-            'cleanup_deleted': True
-        })
-        self.use_cache = self.incremental_cfg.get('enabled', True) and not self.args.full_rescan
-        self.cleanup_deleted = self.incremental_cfg.get('cleanup_deleted', True) and not self.args.dry_run
+        if needed.value == 0:
+            return _owner_fallback()
 
-        if self.use_cache or self.cleanup_deleted:
-            self._init_cache()
+        # Étape 2 : récupérer le Security Descriptor
+        sd_buffer = ctypes.create_string_buffer(needed.value)
+        ok = advapi32.GetFileSecurityW(
+            ctypes.c_wchar_p(full_path),
+            OWNER_SECURITY_INFORMATION,
+            sd_buffer,
+            needed,
+            ctypes.byref(needed)
+        )
+        if not ok:
+            return _owner_fallback()
 
-    def validate_sources(self):
-        sources = self.config.get('nas_sources', [])
-        if not sources:
-            return
+        # Étape 3 : extraire le SID du propriétaire
+        owner_sid = ctypes.c_void_p()
+        defaulted = wintypes.BOOL()
+        ok = advapi32.GetSecurityDescriptorOwner(
+            sd_buffer,
+            ctypes.byref(owner_sid),
+            ctypes.byref(defaulted)
+        )
+        if not ok or not owner_sid:
+            return _owner_fallback()
 
-        labels = []
-        paths = []
+        # Étape 4 : résoudre le SID en nom DOMAINE\utilisateur
+        name = ctypes.create_unicode_buffer(256)
+        domain = ctypes.create_unicode_buffer(256)
+        name_size = wintypes.DWORD(256)
+        domain_size = wintypes.DWORD(256)
+        sid_type = wintypes.DWORD()
 
-        for src in sources:
-            label = src.get('label')
-            path = src.get('path')
+        ok = advapi32.LookupAccountSidW(
+            None,
+            owner_sid,
+            name,
+            ctypes.byref(name_size),
+            domain,
+            ctypes.byref(domain_size),
+            ctypes.byref(sid_type)
+        )
+        if ok:
+            user = name.value
+            dom = domain.value
+            return f"{dom}\\{user}" if dom else user
 
-            if not label or not path:
-                raise ValueError("Chaque source doit avoir un 'label' et un 'path' définis.")
+        return _owner_fallback()
 
-            # Normaliser le chemin
-            norm_path = os.path.abspath(os.path.normpath(path))
+    except Exception:
+        return _owner_fallback()
 
-            # 1. Vérifier les doublons de labels
-            if label in labels:
-                raise ValueError(
-                    f"Erreur de configuration : Le label '{label}' est configuré plusieurs fois. "
-                    f"Chaque source doit posséder un label unique pour éviter les conflits de nettoyage du cache."
-                )
-            labels.append(label)
 
-            # 2. Vérifier les doublons de chemins
-            if norm_path in paths:
-                raise ValueError(
-                    f"Erreur de configuration : Le chemin '{path}' (résolu en '{norm_path}') "
-                    f"est configuré plusieurs fois dans nas_sources."
-                )
-            paths.append(norm_path)
+def _owner_fallback() -> str:
+    """Retourne l'utilisateur Windows courant en cas d'échec de résolution."""
+    try:
+        domain = os.environ.get("USERDOMAIN", "")
+        username = os.environ.get("USERNAME", "unknown")
+        return f"{domain}\\{username}" if domain else username
+    except Exception:
+        return "unknown"
 
-        # 3. Vérifier les chemins imbriqués / inclus
-        for i, path1 in enumerate(paths):
-            p1 = Path(path1)
-            for j, path2 in enumerate(paths):
-                if i == j:
-                    continue
-                p2 = Path(path2)
-                is_nested = False
-                try:
-                    # Si p2 est un sous-dossier de p1, p2.relative_to(p1) réussira
-                    p2.relative_to(p1)
-                    is_nested = True
-                except ValueError:
-                    # Les chemins ne sont pas imbriqués dans ce sens
-                    pass
-                
-                if is_nested:
-                    raise ValueError(
-                        f"Erreur de configuration : Le chemin '{sources[j]['path']}' est un sous-dossier de "
-                        f"'{sources[i]['path']}'. L'imbrication de sources n'est pas autorisée pour éviter les conflits d'indexation."
-                    )
 
-    def _init_cache(self):
-        script_dir = Path(__file__).parent
-        self.cache_db_path = script_dir / self.incremental_cfg.get('cache_path', 'reports/scan_cache.db')
-        self.cache_db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._get_db_conn() as conn:
-            conn.execute("""
-            CREATE TABLE IF NOT EXISTS file_cache (
-                path_hash TEXT PRIMARY KEY,
-                full_path TEXT NOT NULL,
-                mtime REAL NOT NULL,
-                size INTEGER NOT NULL,
-                last_seen TEXT NOT NULL,
-                source_label TEXT NOT NULL
-            )
-            """)
-            conn.commit()
 
-    def _get_db_conn(self):
-        conn = sqlite3.connect(self.cache_db_path, timeout=60.0)
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
 
-    def create_index(self):
+class DataCataloger:
+    def __init__(self, source: dict, args=None, progress_callback=None):
         """
-        Crée l'index ES avec le mapping optimisé.
-        Idempotent : ne fait rien si l'index existe déjà (sauf si --recreate-index).
+        source : dict avec 'label' et 'path' (lu depuis la table nas_sources en DB).
+        args   : argparse.Namespace optionnel.
+        progress_callback : fonction(count, message, finished=False) pour l'UI.
         """
-        if getattr(self.args, "recreate_index", False):
-            if self.es.indices.exists(index=self.index_name):
-                logger.info(f"Suppression de l'index existant '{self.index_name}' (--recreate-index)...")
-                self.es.indices.delete(index=self.index_name, ignore_unavailable=True)
-            if self.use_cache:
-                logger.info("Vidage du cache SQLite pour forcer une réindexation complète...")
-                try:
-                    with self._get_db_conn() as conn:
-                        conn.execute("DELETE FROM file_cache")
-                        conn.commit()
-                except Exception as e:
-                    logger.warning(f"Impossible de vider le cache SQLite : {e}")
+        self.source = source
+        self.args = args or argparse.Namespace(
+            full_rescan=False, dry_run=False, recreate_index=False
+        )
+        self.progress_callback = progress_callback
 
-        settings = {
-            "index.max_ngram_diff": 8,
-            "analysis": {
-                "char_filter": {
-                    "backslash_to_slash": {
-                        "type": "pattern_replace",
-                        "pattern": "\\\\",
-                        "replacement": "/"
-                    }
-                },
-                "tokenizer": {
-                    "path_hierarchy_tokenizer": {
-                        "type": "path_hierarchy",
-                        "delimiter": "/"
-                    },
-                    "custom_words_tokenizer": {
-                        "type": "pattern",
-                        "pattern": "[/\\\\\\s\\-_.;:]+"
-                    }
-                },
-                "filter": {
-                    "infix_filter": {
-                        "type": "ngram",
-                        "min_gram": 2,
-                        "max_gram": 10
-                    }
-                },
-                "analyzer": {
-                    "path_hierarchy_analyzer": {
-                        "type": "custom",
-                        "char_filter": ["backslash_to_slash"],
-                        "tokenizer": "path_hierarchy_tokenizer"
-                    },
-                    "infix_analyzer": {
-                        "type": "custom",
-                        "tokenizer": "custom_words_tokenizer",
-                        "filter": ["lowercase", "infix_filter"]
-                    },
-                    "search_words_analyzer": {
-                        "type": "custom",
-                        "tokenizer": "custom_words_tokenizer",
-                        "filter": ["lowercase"]
-                    }
-                }
-            }
-        }
-        mappings = {
-            "properties": {
-                "nom_fichier": {
-                    "type": "text",
-                    "analyzer": "infix_analyzer",
-                    "search_analyzer": "search_words_analyzer",
-                    "fields": {"keyword": {"type": "keyword"}}
-                },
-                "chemin_complet": {
-                    "type": "text",
-                    "analyzer": "infix_analyzer",
-                    "search_analyzer": "search_words_analyzer",
-                    "fields": {
-                        "keyword": {"type": "keyword", "ignore_above": 1024},
-                        "hierarchy": {
-                            "type": "text",
-                            "analyzer": "path_hierarchy_analyzer"
-                        }
-                    }
-                },
-                "taille": {"type": "long"},
-                "extension": {"type": "keyword"},
-                "date_modification": {"type": "date"},
-                "date_indexation": {"type": "date"},
-                "proprietaire": {"type": "keyword"},
-                "nas_origine": {"type": "keyword"},
-                "est_vide": {"type": "boolean"},
-                "tags": {"type": "keyword"}
-            }
-        }
-
-        if not self.es.indices.exists(index=self.index_name):
-            self.es.indices.create(
-                index=self.index_name,
-                settings=settings,
-                mappings=mappings
-            )
-            logger.info(f"Index '{self.index_name}' créé avec succès.")
-        else:
-            logger.info(f"Index '{self.index_name}' existe déjà — création ignorée.")
+        # Lire les options depuis la DB (avec fallback si pas encore connecté)
+        try:
+            conn = get_db_connection()
+            self.scan_threads  = int(get_app_config(conn, 'scan_threads',  '4'))
+            self.use_cache     = (get_app_config(conn, 'cleanup_deleted', 'true') == 'true') \
+                                  and not self.args.full_rescan
+            self.cleanup_deleted = (get_app_config(conn, 'cleanup_deleted', 'true') == 'true') \
+                                    and not self.args.dry_run
+            conn.close()
+        except Exception:
+            self.scan_threads    = 4
+            self.use_cache       = not self.args.full_rescan
+            self.cleanup_deleted = not self.args.dry_run
 
     def _fast_scan(self, root_path: str):
         """
         Parcours itératif avec os.scandir via une pile (stack).
+        Gère les erreurs Windows spécifiques (WinError 5, WinError 1920, etc.)
         """
         stack = [root_path]
         while stack:
@@ -265,292 +168,316 @@ class DataCataloger:
             try:
                 with os.scandir(current) as it:
                     for entry in it:
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(entry.path)
-                        else:
-                            yield entry
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            else:
+                                yield entry
+                        except (PermissionError, OSError) as e:
+                            logger.warning(f"Impossible d'accéder à l'entrée '{entry.path}' : {e}")
             except PermissionError:
                 logger.warning(f"Permission refusée : {current}")
             except OSError as e:
-                logger.error(f"Erreur OS sur {current} : {e}")
-
-    def generate_actions(self, source: dict, run_stats: dict, conn: sqlite3.Connection, now_iso: str):
-        """
-        Générateur de documents pour helpers.bulk.
-        Maintient l'état du cache SQLite pour chaque fichier.
-        """
-        root_path = source['path']
-        nas_label = source['label']
-
-        if not os.path.exists(root_path):
-            logger.error(f"Chemin inaccessible ou inexistant : '{root_path}'")
-            return
-
-        cache_updates = []
-
-        for entry in self._fast_scan(root_path):
-            full_path = entry.path
-            try:
-                stats = entry.stat(follow_symlinks=False)
-                _, ext = os.path.splitext(entry.name)
-
-                norm_path = os.path.normpath(full_path)
-                doc_id = hashlib.md5(norm_path.encode('utf-8', errors='replace')).hexdigest()
-
-                if self.use_cache and conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT mtime, size FROM file_cache WHERE path_hash=?", (doc_id,))
-                    row = cursor.fetchone()
-                    
-                    if row and row[0] == stats.st_mtime and row[1] == stats.st_size:
-                        run_stats['cached_hit'] += 1
-                        if not self.args.dry_run:
-                            cache_updates.append((now_iso, doc_id))
-                            if len(cache_updates) >= 1000:
-                                conn.executemany("UPDATE file_cache SET last_seen=? WHERE path_hash=?", cache_updates)
-                                conn.commit()
-                                cache_updates.clear()
-                        continue
-                    elif row:
-                        run_stats['modified'] += 1
-                    else:
-                        run_stats['new'] += 1
+                # WinError 5 = Accès refusé, WinError 1920 = Fichier inaccessible (lien brisé, etc.)
+                err_code = getattr(e, 'winerror', None)
+                if err_code in (5, 1920, 32, 53):
+                    logger.warning(f"Accès Windows refusé ({err_code}) : {current}")
                 else:
-                    run_stats['processed_no_cache'] += 1
+                    logger.error(f"Erreur OS sur {current} : {e}")
 
-                # Génération du document ES
-                if not self.args.dry_run:
-                    yield {
-                        "_index": self.index_name,
-                        "_id": doc_id,
-                        "_source": {
-                            "nom_fichier": entry.name,
-                            "chemin_complet": full_path,
-                            "taille": stats.st_size,
-                            "extension": ext.lower().lstrip('.'),
-                            "date_modification": datetime.fromtimestamp(stats.st_mtime).isoformat(),
-                            "date_indexation": now_iso,
-                            "proprietaire": get_file_owner(full_path, stats),
-                            "nas_origine": nas_label,
-                            "est_vide": stats.st_size == 0
-                        }
-                    }
-
-                # Insertion/Mise à jour en cache
-                if self.use_cache and not self.args.dry_run and conn:
-                    conn.execute("""
-                    INSERT INTO file_cache (path_hash, full_path, mtime, size, last_seen, source_label) 
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(path_hash) DO UPDATE SET 
-                        mtime=excluded.mtime, 
-                        size=excluded.size, 
-                        last_seen=excluded.last_seen
-                    """, (doc_id, full_path, stats.st_mtime, stats.st_size, now_iso, nas_label))
-
-            except (PermissionError, OSError) as e:
-                logger.warning(f"Impossible de lire '{full_path}' : {e}")
-                continue
-
-        # Sauvegarde finale des timers last_seen
-        if self.use_cache and not self.args.dry_run and conn:
-            if cache_updates:
-                conn.executemany("UPDATE file_cache SET last_seen=? WHERE path_hash=?", cache_updates)
-            conn.commit()
+    def _notify_interrupt(self, label: str, cause: str, t0: float):
+        """Notifie l'UI et les logs de l'interruption d'un scan avec sa cause."""
+        duration = time.time() - t0
+        message = (
+            f"⚠ Scan '{label}' interrompu après {duration:.1f}s — "
+            f"Cause : {cause}"
+        )
+        logger.error(f"[{label}] {message}")
+        if self.progress_callback:
+            self.progress_callback(0, message, finished=True, error=True)
 
     def _index_source(self, source: dict):
         """
-        Indexe une source NAS via helpers.bulk avec cache incrémental.
+        Indexe une source NAS dans PostgreSQL.
+        Notifie l'UI en cas d'interruption avec la cause précise.
         """
         label = source['label']
-        
-        # Filtrer si l'argument --source a été passé
-        if self.args.source and self.args.source != label:
-            return
-            
+        root_path = source['path']
+
         logger.info(f"[{label}] Démarrage du scan...")
         t0 = time.time()
-        
         now = datetime.now()
-        now_iso = now.isoformat()
-        
-        run_stats = {'new': 0, 'modified': 0, 'cached_hit': 0, 'processed_no_cache': 0}
-        
-        conn = self._get_db_conn() if self.use_cache or self.cleanup_deleted else None
-        
-        try:
-            if conn and self.use_cache:
-                cur = conn.cursor()
-                cur.execute("SELECT COUNT(*) FROM file_cache WHERE source_label=?", (label,))
-                cached_count = cur.fetchone()[0]
-                logger.info(f"[{label}] Scan incrémental : {cached_count} fichiers en cache")
-            elif self.args.full_rescan:
-                logger.info(f"[{label}] Scan complet forcé (cache ignoré)")
-            
-            success = 0
-            if self.args.dry_run:
-                # Mode simulation, on consomme juste le générateur sans l'envoyer à ES
-                for _ in self.generate_actions(source, run_stats, conn, now_iso):
-                    success += 1
-            else:
-                success, failed = helpers.bulk(
-                    self.es,
-                    self.generate_actions(source, run_stats, conn, now_iso),
-                    chunk_size=self.chunk_size,
-                    raise_on_error=False
-                )
-                if failed:
-                    logger.warning(f"[{label}] {len(failed)} document(s) en erreur lors du bulk.")
-                    for err in failed[:5]:
-                        logger.warning(f"  └─ {err}")
-                    if len(failed) > 5:
-                        logger.warning(f"  └─ ... et {len(failed) - 5} autres erreurs.")
 
-            duration = time.time() - t0
-            
-            # Phase 2 : Nettoyage des fichiers supprimés du disque
-            deleted_count = 0
-            if self.cleanup_deleted and conn and not self.args.dry_run:
-                cur = conn.cursor()
-                cur.execute("SELECT path_hash FROM file_cache WHERE source_label=? AND last_seen < ?", (label, now_iso))
-                deleted_docs = cur.fetchall()
-                if deleted_docs:
-                    bulk_deletes = []
-                    for row in deleted_docs:
-                        bulk_deletes.append({
-                            "_op_type": "delete",
-                            "_index": self.index_name,
-                            "_id": row[0]
-                        })
-                    es_deleted, _ = helpers.bulk(self.es, bulk_deletes, raise_on_error=False)
-                    deleted_count = es_deleted
-                    cur.execute("DELETE FROM file_cache WHERE source_label=? AND last_seen < ?", (label, now_iso))
+        if not os.path.exists(root_path):
+            cause = f"Chemin inaccessible ou inexistant : '{root_path}'"
+            self._notify_interrupt(label, cause, t0)
+            raise FileNotFoundError(cause)
+
+        run_stats = {'new': 0, 'modified': 0, 'cached_hit': 0}
+
+        try:
+            conn = get_db_connection()
+
+            # Charger le cache PostgreSQL en mémoire pour ce NAS
+            db_cache = {}
+            if self.use_cache:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id, date_modification, taille FROM files WHERE nas_origine=%s", (label,))
+                    for row in cur.fetchall():
+                        db_cache[row[0]] = (row[1], row[2])
+                logger.info(f"[{label}] Scan incrémental : {len(db_cache)} fichiers en cache mémoire")
+
+            insert_list = []
+            hit_ids = []
+
+            def flush_batches(cur):
+                if insert_list:
+                    query = """
+                    INSERT INTO files (id, nom_fichier, chemin_complet, taille, extension, date_modification, date_creation, date_indexation, proprietaire, nas_origine, est_vide, last_seen)
+                    VALUES %s
+                    ON CONFLICT (id) DO UPDATE SET
+                        nom_fichier = EXCLUDED.nom_fichier,
+                        chemin_complet = EXCLUDED.chemin_complet,
+                        taille = EXCLUDED.taille,
+                        extension = EXCLUDED.extension,
+                        date_modification = EXCLUDED.date_modification,
+                        date_creation = EXCLUDED.date_creation,
+                        date_indexation = EXCLUDED.date_indexation,
+                        proprietaire = EXCLUDED.proprietaire,
+                        est_vide = EXCLUDED.est_vide,
+                        last_seen = EXCLUDED.last_seen
+                    """
+                    execute_values(cur, query, insert_list)
+                    insert_list.clear()
+
+                if hit_ids:
+                    cur.execute("UPDATE files SET last_seen = %s WHERE id = ANY(%s)", (now, hit_ids))
+                    hit_ids.clear()
+
+            with conn.cursor() as cur:
+                for entry in self._fast_scan(root_path):
+                    full_path = entry.path
+                    try:
+                        stats = entry.stat(follow_symlinks=False)
+                        _, ext = os.path.splitext(entry.name)
+
+                        norm_path = os.path.normpath(full_path)
+                        doc_id = hashlib.md5(norm_path.encode('utf-8', errors='replace')).hexdigest()
+
+                        stats_mtime_dt = datetime.fromtimestamp(int(stats.st_mtime))
+
+                        # Extraction de la date de création (birthtime) avec fallback sur mtime (Option A)
+                        try:
+                            if sys.platform == "win32":
+                                birth_time = stats.st_ctime
+                            else:
+                                birth_time = getattr(stats, "st_birthtime", stats.st_mtime)
+                            stats_ctime_dt = datetime.fromtimestamp(int(birth_time))
+                        except Exception:
+                            stats_ctime_dt = stats_mtime_dt
+
+                        if self.use_cache and doc_id in db_cache:
+                            row_mtime, row_size = db_cache[doc_id]
+                            if row_mtime == stats_mtime_dt and row_size == stats.st_size:
+                                run_stats['cached_hit'] += 1
+                                if not self.args.dry_run:
+                                    hit_ids.append(doc_id)
+                                    if len(hit_ids) >= 1000:
+                                        flush_batches(cur)
+                                total_processed = run_stats['new'] + run_stats['modified'] + run_stats['cached_hit']
+                                if self.progress_callback and total_processed % 1000 == 0:
+                                    self.progress_callback(total_processed, f"Scan en cours ({label}) : {total_processed} fichiers traités...")
+                                continue
+                            else:
+                                run_stats['modified'] += 1
+                        else:
+                            run_stats['new'] += 1
+
+                        if not self.args.dry_run:
+                            insert_list.append((
+                                doc_id,
+                                entry.name,
+                                full_path,
+                                stats.st_size,
+                                ext.lower().lstrip('.'),
+                                stats_mtime_dt,
+                                stats_ctime_dt,
+                                now,
+                                get_file_owner(full_path, stats),
+                                label,
+                                stats.st_size == 0,
+                                now
+                            ))
+                            if len(insert_list) >= 1000:
+                                flush_batches(cur)
+
+                        total_processed = run_stats['new'] + run_stats['modified'] + run_stats['cached_hit']
+                        if self.progress_callback and total_processed % 1000 == 0:
+                            self.progress_callback(total_processed, f"Scan en cours ({label}) : {total_processed} fichiers traités...")
+
+                    except (PermissionError, OSError) as e:
+                        # Gérer les erreurs Windows spécifiques sans interrompre le scan
+                        err_code = getattr(e, 'winerror', None)
+                        if err_code in (5, 1920, 32, 53):
+                            logger.warning(f"[{label}] Accès Windows refusé ({err_code}) sur '{full_path}'")
+                        else:
+                            logger.warning(f"[{label}] Impossible de lire '{full_path}' : {e}")
+                        continue
+
+                # Final flush
+                if not self.args.dry_run:
+                    flush_batches(cur)
                     conn.commit()
 
-            # Logs synthétiques finaux
-            if self.use_cache:
-                logger.info(f"[{label}] Deltas : {run_stats['new']} nouveaux, {run_stats['modified']} modifiés, {deleted_count} supprimés")
-            if self.args.dry_run:
-                logger.info(f"[{label}] ✓ DRY RUN - {success} documents générés en {duration:.1f}s")
-            else:
-                logger.info(f"[{label}] ✓ {success} documents ES mis à jour, {deleted_count} supprimés.")
-                logger.info(f"[{label}] Durée : {duration:.1f}s")
-                
+            # Phase 2 : Nettoyage des fichiers supprimés
+            deleted_count = 0
+            if self.cleanup_deleted and not self.args.dry_run:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM files WHERE nas_origine=%s AND last_seen < %s RETURNING id", (label, now))
+                    deleted_count = cur.rowcount
+                    conn.commit()
+
+            duration = time.time() - t0
+            logger.info(f"[{label}] Deltas : {run_stats['new']} nouveaux, {run_stats['modified']} modifiés, {deleted_count} supprimés")
+            logger.info(f"[{label}] ✓ Indexation terminée en {duration:.1f}s.")
+
+            if self.progress_callback:
+                total_processed = run_stats['new'] + run_stats['modified'] + run_stats['cached_hit']
+                self.progress_callback(
+                    total_processed,
+                    f"✓ Scan terminé pour {label} en {duration:.1f}s. "
+                    f"{run_stats['new']} nouveaux, {run_stats['modified']} modifiés, {deleted_count} supprimés.",
+                    finished=True
+                )
+
+            # Mettre à jour les stats de la source dans la DB
+            try:
+                total_indexed = run_stats['new'] + run_stats['modified'] + run_stats['cached_hit']
+                update_source_stats(conn, label, total_indexed)
+            except Exception:
+                pass
+
+            conn.close()
+        except psycopg2.OperationalError as e:
+            cause = f"Connexion PostgreSQL perdue : {e}"
+            self._notify_interrupt(label, cause, t0)
+            raise
+        except FileNotFoundError:
+            raise  # déjà notifié
         except Exception as e:
-            logger.critical(f"[{label}] Erreur critique durant le bulk : {e}")
-        finally:
-            if conn:
-                conn.close()
+            cause = f"{type(e).__name__} : {e}"
+            self._notify_interrupt(label, cause, t0)
+            raise
 
     def save_snapshot(self):
         try:
-            idx = self.index_name
-            total_docs = self.es.count(index=idx)["count"]
-            agg_resp = self.es.search(index=idx, body={
-                "size": 0,
-                "track_total_hits": True,
-                "aggs": {
-                    "total_size": {"sum": {"field": "taille"}},
-                    "by_extension": {
-                        "terms": {"field": "extension", "size": 200},
-                        "aggs": {"size": {"sum": {"field": "taille"}}}
-                    },
-                    "by_source": {
-                        "terms": {"field": "nas_origine", "size": 50},
-                        "aggs": {"size": {"sum": {"field": "taille"}}}
-                    },
-                    "by_size_range": {
-                        "range": {
-                            "field": "taille",
-                            "ranges": [
-                                {"key": "0-1KB",      "from": 0,         "to": 1024},
-                                {"key": "1KB-1MB",    "from": 1024,      "to": 1048576},
-                                {"key": "1MB-100MB",  "from": 1048576,   "to": 104857600},
-                                {"key": "100MB-1GB",  "from": 104857600, "to": 1073741824},
-                                {"key": "1GB+",       "from": 1073741824}
-                            ]
-                        },
-                        "aggs": {"size": {"sum": {"field": "taille"}}}
-                    }
-                }
-            })
-            aggs = agg_resp["aggregations"]
+            conn = get_db_connection()
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*), COALESCE(SUM(taille), 0) FROM files")
+                total_files, total_size = cur.fetchone()
 
-            by_ext = {
-                b["key"]: {"count": b["doc_count"], "size": int(b["size"]["value"])}
-                for b in aggs["by_extension"]["buckets"]
-            }
-            by_source = {
-                b["key"]: {"count": b["doc_count"], "size": int(b["size"]["value"])}
-                for b in aggs["by_source"]["buckets"]
-            }
-            by_size_range = {
-                b["key"]: {"count": b["doc_count"], "size": int(b["size"]["value"])}
-                for b in aggs["by_size_range"]["buckets"]
-            }
+                cur.execute("""
+                    SELECT extension, COUNT(*), COALESCE(SUM(taille), 0)
+                    FROM files
+                    GROUP BY extension
+                    ORDER BY COUNT(*) DESC
+                    LIMIT 200
+                """)
+                by_ext = {
+                    row[0] if row[0] else "sans_extension": {"count": row[1], "size": int(row[2])}
+                    for row in cur.fetchall()
+                }
+
+                cur.execute("""
+                    SELECT nas_origine, COUNT(*), COALESCE(SUM(taille), 0)
+                    FROM files
+                    GROUP BY nas_origine
+                """)
+                by_source = {
+                    row[0]: {"count": row[1], "size": int(row[2])}
+                    for row in cur.fetchall()
+                }
+
+                cur.execute("""
+                    SELECT
+                        COALESCE(SUM(CASE WHEN taille < 1024 THEN 1 ELSE 0 END), 0) as c1,
+                        COALESCE(SUM(CASE WHEN taille < 1024 THEN taille ELSE 0 END), 0) as s1,
+                        COALESCE(SUM(CASE WHEN taille >= 1024 AND taille < 1048576 THEN 1 ELSE 0 END), 0) as c2,
+                        COALESCE(SUM(CASE WHEN taille >= 1024 AND taille < 1048576 THEN taille ELSE 0 END), 0) as s2,
+                        COALESCE(SUM(CASE WHEN taille >= 1048576 AND taille < 104857600 THEN 1 ELSE 0 END), 0) as c3,
+                        COALESCE(SUM(CASE WHEN taille >= 1048576 AND taille < 104857600 THEN taille ELSE 0 END), 0) as s3,
+                        COALESCE(SUM(CASE WHEN taille >= 104857600 AND taille < 1073741824 THEN 1 ELSE 0 END), 0) as c4,
+                        COALESCE(SUM(CASE WHEN taille >= 104857600 AND taille < 1073741824 THEN taille ELSE 0 END), 0) as s4,
+                        COALESCE(SUM(CASE WHEN taille >= 1073741824 THEN 1 ELSE 0 END), 0) as c5,
+                        COALESCE(SUM(CASE WHEN taille >= 1073741824 THEN taille ELSE 0 END), 0) as s5
+                    FROM files
+                """)
+                r = cur.fetchone()
+                by_size_range = {
+                    "0-1KB":     {"count": r[0], "size": int(r[1])},
+                    "1KB-1MB":   {"count": r[2], "size": int(r[3])},
+                    "1MB-100MB": {"count": r[4], "size": int(r[5])},
+                    "100MB-1GB": {"count": r[6], "size": int(r[7])},
+                    "1GB+":      {"count": r[8], "size": int(r[9])}
+                }
+
+            conn.close()
 
             snapshot = {
                 "timestamp": datetime.now().isoformat(),
-                "total_files": total_docs,
-                "total_size_bytes": int(aggs["total_size"]["value"]),
+                "total_files": total_files,
+                "total_size_bytes": int(total_size),
                 "by_extension": by_ext,
                 "by_source": by_source,
                 "by_size_range": by_size_range
             }
 
-            script_dir = Path(__file__).parent
-            snap_dir = script_dir / "reports" / "snapshots"
-            snap_dir.mkdir(parents=True, exist_ok=True)
-
-            filename = snap_dir / f"snapshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
             if not self.args.dry_run:
-                with open(filename, "w", encoding="utf-8") as f:
-                    json.dump(snapshot, f, ensure_ascii=False, indent=2)
-                logger.info(f"✓ Snapshot sauvegardé : {filename}")
+                from psycopg2.extras import Json
+                conn = get_db_connection()
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO snapshots (timestamp, data) VALUES (NOW(), %s)",
+                        (Json(snapshot),)
+                    )
+                    conn.commit()
+                conn.close()
+                logger.info("✓ Snapshot historique sauvegardé en BDD (table snapshots).")
             else:
                 logger.info("✓ DRY RUN - Snapshot non sauvegardé")
         except Exception as e:
             logger.warning(f"Impossible de sauvegarder le snapshot : {e}")
 
     def run(self):
-        if not self.args.dry_run:
-            self.create_index()
-            
-        sources = self.config.get('nas_sources', [])
+        conn = get_db_connection()
+        if getattr(self.args, "recreate_index", False):
+            logger.info("Recréation de la base de données (purge de la table files)...")
+            with conn.cursor() as cur:
+                cur.execute("TRUNCATE TABLE files;")
+                conn.commit()
 
-        if not sources:
-            logger.warning("Aucune source NAS définie dans config.yml — rien à faire.")
-            return
+        # S'assurer que le schéma est initialisé (crée nas_sources, app_config si absent)
+        init_db(conn)
+        conn.close()
 
-        if self.scan_threads > 1 and len(sources) > 1:
-            logger.info(
-                f"Mode parallèle activé : {self.scan_threads} thread(s) "
-                f"pour {len(sources)} source(s)."
-            )
-            with ThreadPoolExecutor(max_workers=self.scan_threads) as executor:
-                futures = {
-                    executor.submit(self._index_source, src): src['label']
-                    for src in sources
-                }
-                for future in as_completed(futures):
-                    label = futures[future]
-                    try:
-                        future.result()
-                    except Exception as e:
-                        logger.error(f"[{label}] Thread terminé en erreur : {e}")
-        else:
-            for source in sources:
-                self._index_source(source)
+        # Lancer le scan de la source unique
+        self._index_source(self.source)
 
         logger.info("=== Catalogage terminé. ===")
         self.save_snapshot()
 
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Catalogue NAS indexer avec mode incrémental.")
-    parser.add_argument('--full-rescan', action='store_true', help='Ignorer le cache et re-scanner tous les fichiers')
-    parser.add_argument('--recreate-index', action='store_true', help='Supprimer et recréer l\'index (vide aussi le cache)')
-    parser.add_argument('--source', type=str, help='Limiter le scan à une source spécifique (label)')
-    parser.add_argument('--dry-run', action='store_true', help='Simuler sans écrire dans ES ni le cache')
+    parser = argparse.ArgumentParser(description="Catalogue NAS indexer avec PostgreSQL.")
+    parser.add_argument('--full-rescan',    action='store_true', help='Ignorer le cache et tout re-scanner')
+    parser.add_argument('--recreate-index', action='store_true', help='Vider la table files (rescan complet)')
+    parser.add_argument('--dry-run',        action='store_true', help='Simuler sans écrire en base')
+    parser.add_argument('--label', type=str, required=True, help='Label de la source NAS')
+    parser.add_argument('--path',  type=str, required=True, help='Chemin de la source NAS')
     args = parser.parse_args()
 
-    cataloger = DataCataloger(args=args)
+    cataloger = DataCataloger(
+        source={'label': args.label, 'path': args.path},
+        args=args
+    )
     cataloger.run()

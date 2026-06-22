@@ -10,9 +10,8 @@ const TABS: Tab[] = [
   { id: 'dashboard', label: 'Dashboard', icon: '📊' },
   { id: 'search', label: 'Recherche', icon: '🔍' },
   { id: 'heaviest', label: 'Fichiers lourds', icon: '⚖️' },
-  { id: 'cleanup', label: 'Nettoyage', icon: '🧹' },
   { id: 'evolution', label: 'Évolution', icon: '📈' },
-
+  { id: 'config', label: 'Scan & Import', icon: '⚙️' },
 ];
 
 export const Layout = ({ children, currentTab, setCurrentTab }: { 
@@ -28,13 +27,13 @@ export const Layout = ({ children, currentTab, setCurrentTab }: {
             🗂️
           </div>
           <div>
-            <h1 className="text-xl font-bold tracking-tight m-0">Catalogue NAS</h1>
+            <h1 className="text-xl font-bold tracking-tight m-0">Catalogue de Fichiers</h1>
             <span className="text-xs text-text3">Data Explorer</span>
           </div>
         </div>
         <div className="flex items-center gap-2 text-xs text-text3">
           <div className="w-2 h-2 rounded-full bg-success shadow-[0_0_8px_theme('colors.success')] animate-[pulse_2s_infinite]" />
-          <span>Elasticsearch connecté</span>
+          <span>PostgreSQL connecté</span>
         </div>
       </header>
       

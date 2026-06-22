@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { fetchCleanupScan, deleteCleanupFiles } from '../../../api/cleanup';
 import { Spinner } from '../../ui/Spinner';
 import { Copy, Download, AlertCircle } from 'lucide-react';
@@ -27,6 +27,7 @@ const fmtDate = (d?: string) => {
 };
 
 export const CleanupTab = () => {
+  const queryClient = useQueryClient();
   const [years, setYears] = useState(2);
   const [report, setReport] = useState<any>(null);
   const [currentCategory, setCurrentCategory] = useState<string | null>(null);
@@ -44,6 +45,8 @@ export const CleanupTab = () => {
   const { mutateAsync: deleteFiles, isPending: isDeleting } = useMutation({
     mutationFn: (paths: string[]) => deleteCleanupFiles(paths),
     onSuccess: () => {
+      // Invalider le cache global pour rafraîchir le Dashboard et la Recherche
+      queryClient.invalidateQueries();
       // Re-scan after success
       scan();
     }

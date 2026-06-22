@@ -1,58 +1,32 @@
 """
-Catalogue NAS — Backend Flask
-API légère faisant proxy vers Elasticsearch.
-Évite les problèmes CORS et centralise la logique de requête ES.
+Catalogue NAS — Backend Flask (Version PostgreSQL)
+Refactorisé pour déploiement Windows 10 — Aéronavale
+Suppressions SSI : thumbnails, cleanup physique, alertes, email SMTP
 """
 import os
 import io
 import csv
 import json
-import yaml
-import subprocess
 import hashlib
 from datetime import datetime
 from pathlib import Path
-from flask import Flask, jsonify, request, render_template, abort, Response, stream_with_context, send_from_directory, send_file
-from elasticsearch import Elasticsearch, exceptions as es_exceptions
+from flask import Flask, jsonify, request, Response, stream_with_context, send_from_directory, send_file
 import sys
+import psycopg2
+from psycopg2.extras import execute_values
+from concurrent.futures import ThreadPoolExecutor
+import threading
 
-try:
-    from PIL import Image
-    import pdf2image
-    THUMBNAIL_LIBS_AVAILABLE = True
-except ImportError:
-    THUMBNAIL_LIBS_AVAILABLE = False
-
-
-# ──────────────────────────────────────────────
-# Config
-# ──────────────────────────────────────────────
 # Répertoire racine du projet (parent du dossier app/)
-PROJECT_ROOT = Path(__file__).parent.parent
-# Chemin absolu vers config.yml — fonctionne quel que soit le CWD de lancement
-CONFIG_PATH = os.environ.get("CONFIG_PATH", str(PROJECT_ROOT / "config.yml"))
+PROJECT_ROOT_RAW = Path(__file__).parent.parent
+sys.path.append(str(PROJECT_ROOT_RAW))
 
-def load_config():
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+# Importer le gestionnaire de base de données PostgreSQL
+from db import get_project_root, get_db_connection, init_db, get_db_url
+PROJECT_ROOT = get_project_root()
+
 
 app = Flask(__name__)
-
-def get_es():
-    es_url = os.environ.get("ES_URL")
-    if not es_url:
-        es_url = load_config()["elasticsearch"]["url"]
-    return Elasticsearch(es_url, request_timeout=15)
-
-def get_index():
-    idx = os.environ.get("ES_INDEX")
-    if not idx:
-        idx = load_config()["elasticsearch"]["index_name"]
-    return idx
-
-
-
-
 
 
 # ──────────────────────────────────────────────
@@ -67,6 +41,73 @@ def serve_react(path):
     if os.path.exists(os.path.join(dist_dir, path)) and path != "":
         return send_from_directory(dist_dir, path)
     return send_from_directory(dist_dir, 'index.html')
+
+
+# ──────────────────────────────────────────────
+# Utilitaires de sécurité
+# ──────────────────────────────────────────────
+def _check_api_token():
+    """
+    Réseau fermé de confiance : retour automatique de True.
+    """
+    return True
+
+def _is_path_allowed(path_str: str) -> bool:
+    """
+    Réseau fermé de confiance : retour automatique de True.
+    """
+    return True
+
+
+# ──────────────────────────────────────────────
+# API – Connexion Base de Données (Gate Page)
+# ──────────────────────────────────────────────
+import db
+
+@app.route("/api/db/status", methods=["GET"])
+def api_db_status():
+    url = get_db_url()
+    if not url:
+        return jsonify({"connected": False, "message": "Aucune URL de base de données configurée"})
+
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+        conn.close()
+
+        # Obscurcir l'URL pour la sécurité
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(url)
+            obfuscated = f"{parsed.scheme}://{parsed.username}:******@{parsed.hostname}:{parsed.port}{parsed.path}"
+        except Exception:
+            obfuscated = "postgresql://******"
+
+        return jsonify({"connected": True, "url": obfuscated})
+    except Exception as e:
+        return jsonify({"connected": False, "error": str(e), "message": "Impossible de se connecter à la base de données"})
+
+@app.route("/api/db/connect", methods=["POST"])
+def api_db_connect():
+    """
+    Connexion à une base de données PostgreSQL.
+    """
+    data = request.get_json(force=True) or {}
+    url = data.get("url")
+    if not url:
+        return jsonify({"error": "URL de base de données requise"}), 400
+
+    try:
+        conn = psycopg2.connect(url)
+        conn.autocommit = False
+        init_db(conn)
+        conn.close()
+
+        db.set_db_url(url)
+        return jsonify({"ok": True, "message": "Liaison de données établie avec succès"})
+    except Exception as e:
+        return jsonify({"error": f"Échec de connexion : {str(e)}"}), 400
 
 
 # ──────────────────────────────────────────────
@@ -97,86 +138,100 @@ def api_search():
     date_mode  = request.args.get("date_mode", "")
     date_start = request.args.get("date_start", "")
     date_end   = request.args.get("date_end", "")
-    # Tags : accepte ?tags=a&tags=b ou ?tags=a,b
+
+    # Tags
     tags_raw = request.args.getlist("tags")
     tags = []
     for t in tags_raw:
         tags.extend([x.strip() for x in t.split(",") if x.strip()])
 
-    must_clauses = []
-    if q:
-        must_clauses.append({
-            "multi_match": {
-                "query": q,
-                "fields": ["nom_fichier^3", "chemin_complet", "chemin_complet.hierarchy", "extension"],
-                "type": "best_fields",
-                "fuzziness": "AUTO"
-            }
-        })
-    else:
-        must_clauses.append({"match_all": {}})
+    where_clauses = []
+    query_params = []
 
-    filter_clauses = []
+    if q:
+        q_pattern = f"%{q}%"
+        where_clauses.append("(nom_fichier ILIKE %s OR chemin_complet ILIKE %s OR extension ILIKE %s)")
+        query_params.extend([q_pattern, q_pattern, q_pattern])
+
     if source:
-        filter_clauses.append({"term": {"nas_origine": source}})
+        where_clauses.append("nas_origine = %s")
+        query_params.append(source)
+
     if ext:
-        filter_clauses.append({"term": {"extension": ext.lower().lstrip(".")}})
+        where_clauses.append("extension = %s")
+        query_params.append(ext.lower().lstrip("."))
+
     if empty:
-        filter_clauses.append({"term": {"est_vide": True}})
+        where_clauses.append("est_vide = TRUE")
+
     if tags:
-        filter_clauses.append({"terms": {"tags": tags}})
+        where_clauses.append("tags && %s")
+        query_params.append(tags)
 
     if date_mode and (date_start or date_end):
-        range_query = {}
         if date_mode == "after" and date_start:
-            range_query["gte"] = date_start
+            where_clauses.append("date_modification >= %s")
+            query_params.append(date_start)
         elif date_mode == "before" and date_end:
-            range_query["lte"] = date_end
+            where_clauses.append("date_modification <= %s")
+            query_params.append(date_end)
         elif date_mode == "between":
             if date_start:
-                range_query["gte"] = date_start
+                where_clauses.append("date_modification >= %s")
+                query_params.append(date_start)
             if date_end:
-                range_query["lte"] = date_end
-        
-        if range_query:
-            filter_clauses.append({"range": {"date_modification": range_query}})
+                where_clauses.append("date_modification <= %s")
+                query_params.append(date_end)
 
-    es_query = {
-        "track_total_hits": True,
-        "query": {
-            "bool": {
-                "must": must_clauses,
-                "filter": filter_clauses
-            }
-        },
-        "sort": [{sort_by: {"order": order}}],
-        "from": from_,
-        "size": size,
-        "_source": [
-            "nom_fichier", "chemin_complet", "taille",
-            "extension", "date_modification", "nas_origine", "est_vide",
-            "date_indexation", "proprietaire", "tags"
-        ]
+    sort_map = {
+        "date_modification": "date_modification",
+        "taille": "taille",
+        "nom_fichier.keyword": "nom_fichier",
+        "nom_fichier": "nom_fichier"
     }
+    sort_field = sort_map.get(sort_by, "date_modification")
+    sort_order = "DESC" if order.lower() == "desc" else "ASC"
+
+    where_sql = " AND ".join(where_clauses) if where_clauses else "TRUE"
 
     try:
-        es = get_es()
-        resp = es.search(index=get_index(), body=es_query)
-        hits = resp["hits"]
-        results = [
-            {"id": h["_id"], **h["_source"]}
-            for h in hits["hits"]
-        ]
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) FROM files WHERE {where_sql}", query_params)
+            total = cur.fetchone()[0]
+
+            records_query = f"""
+                SELECT id, nom_fichier, chemin_complet, taille, extension, date_modification, nas_origine, est_vide, date_indexation, proprietaire, tags
+                FROM files
+                WHERE {where_sql}
+                ORDER BY {sort_field} {sort_order}
+                LIMIT %s OFFSET %s
+            """
+            cur.execute(records_query, query_params + [size, from_])
+
+            results = []
+            for row in cur.fetchall():
+                results.append({
+                    "id": row[0],
+                    "nom_fichier": row[1],
+                    "chemin_complet": row[2],
+                    "taille": row[3],
+                    "extension": row[4],
+                    "date_modification": row[5].isoformat() if row[5] else None,
+                    "nas_origine": row[6],
+                    "est_vide": row[7],
+                    "date_indexation": row[8].isoformat() if row[8] else None,
+                    "proprietaire": row[9],
+                    "tags": row[10] or []
+                })
+
+        conn.close()
         return jsonify({
-            "total": hits["total"]["value"],
+            "total": total,
             "results": results,
             "from": from_,
             "size": size
         })
-    except es_exceptions.ConnectionError:
-        return jsonify({"error": "Impossible de contacter Elasticsearch. Est-il bien démarré ?"}), 503
-    except es_exceptions.NotFoundError:
-        return jsonify({"error": "Index introuvable. Avez-vous lancé indexer.py ?"}), 404
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -186,62 +241,63 @@ def api_search():
 # ──────────────────────────────────────────────
 @app.route("/api/stats")
 def api_stats():
-    agg_query = {
-        "size": 0,
-        "track_total_hits": True,
-        "aggs": {
-            "total_size": {"sum": {"field": "taille"}},
-            "empty_files": {"filter": {"term": {"est_vide": True}}},
-            "by_extension": {
-                "terms": {"field": "extension", "size": 10},
-                "aggs": {"total_size": {"sum": {"field": "taille"}}}
-            },
-            "by_nas": {
-                "terms": {"field": "nas_origine", "size": 20},
-                "aggs": {"total_size": {"sum": {"field": "taille"}}}
-            },
-            "latest_file": {
-                "top_hits": {
-                    "size": 1,
-                    "sort": [{"date_modification": {"order": "desc"}}],
-                    "_source": ["nom_fichier", "date_modification", "nas_origine"]
-                }
-            }
-        }
-    }
-
     try:
-        es = get_es()
-        idx = get_index()
-        total_docs = es.count(index=idx)["count"]
-        resp = es.search(index=idx, body=agg_query)
-        aggs = resp["aggregations"]
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*), COALESCE(SUM(taille), 0) FROM files")
+            total_files, total_size = cur.fetchone()
 
-        extensions = [
-            {"key": b["key"], "count": b["doc_count"], "size": b["total_size"]["value"]}
-            for b in aggs["by_extension"]["buckets"]
-        ]
-        nas_sources = [
-            {"key": b["key"], "count": b["doc_count"], "size": b["total_size"]["value"]}
-            for b in aggs["by_nas"]["buckets"]
-        ]
-        latest = None
-        hits = aggs["latest_file"]["hits"]["hits"]
-        if hits:
-            latest = hits[0]["_source"]
+            cur.execute("SELECT COUNT(*) FROM files WHERE est_vide = TRUE")
+            empty_files = cur.fetchone()[0]
 
+            cur.execute("""
+                SELECT extension, COUNT(*), COALESCE(SUM(taille), 0)
+                FROM files
+                GROUP BY extension
+                ORDER BY COUNT(*) DESC
+                LIMIT 10
+            """)
+            extensions = [
+                {"key": r[0] if r[0] else "sans_extension", "count": r[1], "size": int(r[2])}
+                for r in cur.fetchall()
+            ]
+
+            cur.execute("""
+                SELECT nas_origine, COUNT(*), COALESCE(SUM(taille), 0)
+                FROM files
+                GROUP BY nas_origine
+                ORDER BY COUNT(*) DESC
+                LIMIT 20
+            """)
+            nas_sources = [
+                {"key": r[0], "count": r[1], "size": int(r[2])}
+                for r in cur.fetchall()
+            ]
+
+            cur.execute("""
+                SELECT nom_fichier, date_modification, nas_origine
+                FROM files
+                ORDER BY date_modification DESC
+                LIMIT 1
+            """)
+            latest_row = cur.fetchone()
+            latest = None
+            if latest_row:
+                latest = {
+                    "nom_fichier": latest_row[0],
+                    "date_modification": latest_row[1].isoformat(),
+                    "nas_origine": latest_row[2]
+                }
+
+        conn.close()
         return jsonify({
-            "total_files": total_docs,
-            "total_size": aggs["total_size"]["value"],
-            "empty_files": aggs["empty_files"]["doc_count"],
+            "total_files": total_files,
+            "total_size": int(total_size),
+            "empty_files": empty_files,
             "top_extensions": extensions,
             "by_nas": nas_sources,
             "latest_file": latest
         })
-    except es_exceptions.ConnectionError:
-        return jsonify({"error": "Elasticsearch inaccessible"}), 503
-    except es_exceptions.NotFoundError:
-        return jsonify({"error": "Index introuvable"}), 404
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -251,36 +307,28 @@ def api_stats():
 # ──────────────────────────────────────────────
 @app.route("/api/cache/stats")
 def api_cache_stats():
-    import sqlite3
-    config = load_config()
-    cache_path = config.get("incremental", {}).get("cache_path", "reports/scan_cache.db")
-    db_file = PROJECT_ROOT / cache_path
-    
-    if not db_file.exists():
-        return jsonify({"total_cached": 0, "db_size_bytes": 0, "last_run": None, "sources": {}})
-        
     try:
-        conn = sqlite3.connect(str(db_file), timeout=5.0)
-        cur = conn.cursor()
-        
-        cur.execute("SELECT COUNT(*) FROM file_cache")
-        total_cached = cur.fetchone()[0]
-        
-        cur.execute("SELECT MAX(last_seen) FROM file_cache")
-        last_run = cur.fetchone()[0]
-        
-        cur.execute("SELECT source_label, COUNT(*), MAX(last_seen) FROM file_cache GROUP BY source_label")
-        sources_data = cur.fetchall()
-        
-        sources = {}
-        for row in sources_data:
-            sources[row[0]] = {"cached": row[1], "last_seen": row[2]}
-            
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM files")
+            total_cached = cur.fetchone()[0]
+
+            cur.execute("SELECT MAX(last_seen) FROM files")
+            last_run_dt = cur.fetchone()[0]
+            last_run = last_run_dt.isoformat() if last_run_dt else None
+
+            cur.execute("SELECT nas_origine, COUNT(*), MAX(last_seen) FROM files GROUP BY nas_origine")
+            sources = {}
+            for row in cur.fetchall():
+                sources[row[0]] = {
+                    "cached": row[1],
+                    "last_seen": row[2].isoformat() if row[2] else None
+                }
         conn.close()
-        
+
         return jsonify({
             "total_cached": total_cached,
-            "db_size_bytes": db_file.stat().st_size,
+            "db_size_bytes": 0,
             "last_run": last_run,
             "sources": sources
         })
@@ -294,15 +342,11 @@ def api_cache_stats():
 @app.route("/api/sources")
 def api_sources():
     try:
-        es = get_es()
-        resp = es.search(
-            index=get_index(),
-            body={
-                "size": 0,
-                "aggs": {"sources": {"terms": {"field": "nas_origine", "size": 50}}}
-            }
-        )
-        sources = [b["key"] for b in resp["aggregations"]["sources"]["buckets"]]
+        conn = get_db_connection()
+        # Lire les sources depuis la table nas_sources
+        sources_list = db.get_all_sources(conn)
+        sources = [src["label"] for src in sources_list]
+        conn.close()
         return jsonify({"sources": sources})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -317,23 +361,38 @@ def api_heaviest():
     source = request.args.get("source", "")
 
     filter_clauses = []
+    query_params = []
     if source:
-        filter_clauses.append({"term": {"nas_origine": source}})
+        filter_clauses.append("nas_origine = %s")
+        query_params.append(source)
 
-    query = {
-        "query": {"bool": {"filter": filter_clauses}} if filter_clauses else {"match_all": {}},
-        "sort": [{"taille": {"order": "desc"}}],
-        "size": n,
-        "_source": [
-            "nom_fichier", "chemin_complet", "taille", "extension",
-            "nas_origine", "date_modification", "tags"
-        ]
-    }
+    where_sql = " AND ".join(filter_clauses) if filter_clauses else "TRUE"
+
+    query = f"""
+        SELECT id, nom_fichier, chemin_complet, taille, extension, nas_origine, date_modification, tags
+        FROM files
+        WHERE {where_sql}
+        ORDER BY taille DESC
+        LIMIT %s
+    """
 
     try:
-        es = get_es()
-        resp = es.search(index=get_index(), body=query)
-        results = [{"id": h["_id"], **h["_source"]} for h in resp["hits"]["hits"]]
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute(query, query_params + [n])
+            results = []
+            for row in cur.fetchall():
+                results.append({
+                    "id": row[0],
+                    "nom_fichier": row[1],
+                    "chemin_complet": row[2],
+                    "taille": row[3],
+                    "extension": row[4],
+                    "nas_origine": row[5],
+                    "date_modification": row[6].isoformat() if row[6] else None,
+                    "tags": row[7] or []
+                })
+        conn.close()
         return jsonify({"results": results})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -357,11 +416,6 @@ def _human_size(n):
 
 @app.route("/api/export/csv")
 def api_export_csv():
-    """
-    Export CSV de tous les fichiers correspondant aux filtres (jusqu'à 50 000).
-    Mêmes paramètres que /api/search mais sans pagination.
-    Paramètre supplémentaire : categorie (pour l'export nettoyage)
-    """
     q          = request.args.get("q", "").strip()
     source     = request.args.get("source", "")
     ext        = request.args.get("ext", "")
@@ -371,109 +425,101 @@ def api_export_csv():
     date_mode  = request.args.get("date_mode", "")
     date_start = request.args.get("date_start", "")
     date_end   = request.args.get("date_end", "")
+
     tags_raw = request.args.getlist("tags")
     tags = []
     for t in tags_raw:
         tags.extend([x.strip() for x in t.split(",") if x.strip()])
-    # Pour l'onglet Nettoyage — liste de chemins spécifiques
-    paths_json = request.args.get("paths", "")
-    include_category = request.args.get("include_category", "false") == "true"
 
-    must_clauses = [{"multi_match": {"query": q, "fields": ["nom_fichier^3", "chemin_complet", "chemin_complet.hierarchy"], "fuzziness": "AUTO"}}] if q else [{"match_all": {}}]
-    filter_clauses = []
+    where_clauses = []
+    query_params = []
+
+    if q:
+        q_pattern = f"%{q}%"
+        where_clauses.append("(nom_fichier ILIKE %s OR chemin_complet ILIKE %s OR extension ILIKE %s)")
+        query_params.extend([q_pattern, q_pattern, q_pattern])
     if source:
-        filter_clauses.append({"term": {"nas_origine": source}})
+        where_clauses.append("nas_origine = %s")
+        query_params.append(source)
     if ext:
-        filter_clauses.append({"term": {"extension": ext.lower().lstrip(".")}})
+        where_clauses.append("extension = %s")
+        query_params.append(ext.lower().lstrip("."))
     if empty:
-        filter_clauses.append({"term": {"est_vide": True}})
+        where_clauses.append("est_vide = TRUE")
     if tags:
-        filter_clauses.append({"terms": {"tags": tags}})
+        where_clauses.append("tags && %s")
+        query_params.append(tags)
 
     if date_mode and (date_start or date_end):
-        range_query = {}
         if date_mode == "after" and date_start:
-            range_query["gte"] = date_start
+            where_clauses.append("date_modification >= %s")
+            query_params.append(date_start)
         elif date_mode == "before" and date_end:
-            range_query["lte"] = date_end
+            where_clauses.append("date_modification <= %s")
+            query_params.append(date_end)
         elif date_mode == "between":
             if date_start:
-                range_query["gte"] = date_start
+                where_clauses.append("date_modification >= %s")
+                query_params.append(date_start)
             if date_end:
-                range_query["lte"] = date_end
-        
-        if range_query:
-            filter_clauses.append({"range": {"date_modification": range_query}})
+                where_clauses.append("date_modification <= %s")
+                query_params.append(date_end)
 
-    base_query = {
-        "query": {"bool": {"must": must_clauses, "filter": filter_clauses}},
-        "sort": [{sort_by: {"order": order}}],
-        "_source": [
-            "nom_fichier", "chemin_complet", "taille", "extension",
-            "date_modification", "date_indexation", "nas_origine",
-            "proprietaire", "tags", "est_vide"
-        ]
+    sort_map = {
+        "date_modification": "date_modification",
+        "taille": "taille",
+        "nom_fichier.keyword": "nom_fichier",
+        "nom_fichier": "nom_fichier"
     }
+    sort_field = sort_map.get(sort_by, "date_modification")
+    sort_order = "DESC" if order.lower() == "desc" else "ASC"
+
+    where_sql = " AND ".join(where_clauses) if where_clauses else "TRUE"
+
+    query = f"""
+        SELECT nom_fichier, chemin_complet, taille, extension, date_modification, date_indexation, nas_origine, proprietaire, tags, est_vide
+        FROM files
+        WHERE {where_sql}
+        ORDER BY {sort_field} {sort_order}
+        LIMIT 50000
+    """
 
     try:
-        es = get_es()
-        idx = get_index()
-
         def generate_csv():
             output = io.StringIO()
             writer = csv.writer(output)
 
-            # En-tête
             headers = [
                 "nom_fichier", "chemin_complet", "taille_octets", "taille_lisible",
                 "extension", "date_modification", "date_indexation",
                 "nas_origine", "proprietaire", "tags", "est_vide"
             ]
-            if include_category:
-                headers.append("categorie_detection")
             writer.writerow(headers)
             yield output.getvalue()
             output.truncate(0)
             output.seek(0)
 
-            # Pagination via search_after
-            search_after = None
-            count = 0
-            MAX = 50000
-            while count < MAX:
-                body = {**base_query, "size": min(1000, MAX - count)}
-                if search_after:
-                    body["search_after"] = search_after
-                resp = es.search(index=idx, body=body)
-                hits = resp["hits"]["hits"]
-                if not hits:
-                    break
-                for h in hits:
-                    s = h.get("_source", {})
-                    tags_val = ", ".join(s.get("tags") or [])
-                    row = [
-                        s.get("nom_fichier", ""),
-                        s.get("chemin_complet", ""),
-                        s.get("taille", 0),
-                        _human_size(s.get("taille", 0)),
-                        s.get("extension", ""),
-                        s.get("date_modification", ""),
-                        s.get("date_indexation", ""),
-                        s.get("nas_origine", ""),
-                        s.get("proprietaire", ""),
-                        tags_val,
-                        s.get("est_vide", False)
-                    ]
-                    if include_category:
-                        row.append("")  # Catégorie vide par défaut
-                    writer.writerow(row)
-                    count += 1
-                yield output.getvalue()
-                output.truncate(0)
-                output.seek(0)
-                search_after = hits[-1]["sort"] if hits[-1].get("sort") else None
-                if not search_after or len(hits) < 1000:
-                    break
+            conn = get_db_connection()
+            with conn.cursor(name="csv_stream_cursor") as cur:
+                cur.execute(query, query_params)
+                while True:
+                    rows = cur.fetchmany(1000)
+                    if not rows:
+                        break
+                    output = io.StringIO()
+                    writer = csv.writer(output)
+                    for r in rows:
+                        tags_val = ", ".join(r[8] or [])
+                        row = [
+                            r[0], r[1], r[2], _human_size(r[2]),
+                            r[3],
+                            r[4].isoformat() if r[4] else "",
+                            r[5].isoformat() if r[5] else "",
+                            r[6], r[7], tags_val, r[9]
+                        ]
+                        writer.writerow(row)
+                    yield output.getvalue()
+            conn.close()
 
         filename = f"export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
         return Response(
@@ -486,28 +532,69 @@ def api_export_csv():
 
 
 # ──────────────────────────────────────────────
-# API – Evolution (snapshots)
+# API – Evolution (snapshots) & Distribution par Âge
 # ──────────────────────────────────────────────
 @app.route("/api/evolution")
 def api_evolution():
-    """Retourne tous les snapshots triés par timestamp."""
-    snap_dir = PROJECT_ROOT / "reports" / "snapshots"
-    if not snap_dir.exists():
-        return jsonify({"snapshots": []})
-
-    snapshots = []
-    for f in sorted(snap_dir.glob("snapshot_*.json")):
-        try:
-            with open(f, "r", encoding="utf-8") as fp:
-                data = json.load(fp)
-                data["_filename"] = f.name
+    try:
+        conn = get_db_connection()
+        snapshots = []
+        with conn.cursor() as cur:
+            cur.execute("SELECT timestamp, data FROM snapshots ORDER BY timestamp ASC")
+            for row in cur.fetchall():
+                ts, data = row
+                if "timestamp" not in data:
+                    data["timestamp"] = ts.isoformat()
                 snapshots.append(data)
-        except Exception:
-            continue
+        conn.close()
+        return jsonify({"snapshots": snapshots})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
-    # Tri par timestamp
-    snapshots.sort(key=lambda x: x.get("timestamp", ""))
-    return jsonify({"snapshots": snapshots})
+
+@app.route("/api/stats/age-distribution")
+def api_age_distribution():
+    try:
+        conn = get_db_connection()
+        modifications = []
+        creations = []
+
+        with conn.cursor() as cur:
+            # Agrégation par mois de modification
+            cur.execute("""
+                SELECT TO_CHAR(date_modification, 'YYYY-MM') AS month_str, COUNT(*), COALESCE(SUM(taille), 0)
+                FROM files
+                GROUP BY month_str
+                ORDER BY month_str
+            """)
+            for row in cur.fetchall():
+                modifications.append({
+                    "date": row[0],
+                    "count": row[1],
+                    "size": int(row[2])
+                })
+
+            # Agrégation par mois de création (repli sur modification si création était NULL)
+            cur.execute("""
+                SELECT TO_CHAR(COALESCE(date_creation, date_modification), 'YYYY-MM') AS month_str, COUNT(*), COALESCE(SUM(taille), 0)
+                FROM files
+                GROUP BY month_str
+                ORDER BY month_str
+            """)
+            for row in cur.fetchall():
+                creations.append({
+                    "date": row[0],
+                    "count": row[1],
+                    "size": int(row[2])
+                })
+
+        conn.close()
+        return jsonify({
+            "modifications": modifications,
+            "creations": creations
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 # ──────────────────────────────────────────────
@@ -515,7 +602,6 @@ def api_evolution():
 # ──────────────────────────────────────────────
 @app.route("/api/tags", methods=["POST"])
 def api_tags_update():
-    """Met à jour les tags d'un document ES."""
     data = request.get_json(force=True)
     file_id = data.get("file_id")
     tags    = data.get("tags", [])
@@ -523,290 +609,294 @@ def api_tags_update():
         return jsonify({"error": "file_id requis"}), 400
 
     try:
-        es = get_es()
-        es.update(index=get_index(), id=file_id, body={"doc": {"tags": tags}})
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute("UPDATE files SET tags = %s WHERE id = %s", (tags, file_id))
+            conn.commit()
+        conn.close()
         return jsonify({"ok": True, "file_id": file_id, "tags": tags})
-    except es_exceptions.NotFoundError:
-        return jsonify({"error": "Document introuvable"}), 404
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/tags/list")
 def api_tags_list():
-    """Retourne tous les tags distincts présents dans l'index."""
     try:
-        es = get_es()
-        resp = es.search(index=get_index(), body={
-            "size": 0,
-            "aggs": {"all_tags": {"terms": {"field": "tags", "size": 200}}}
-        })
-        tags = [b["key"] for b in resp["aggregations"]["all_tags"]["buckets"]]
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute("SELECT DISTINCT unnest(tags) as tag FROM files ORDER BY tag")
+            tags = [row[0] for row in cur.fetchall()]
+        conn.close()
         return jsonify({"tags": tags})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
 
 # ──────────────────────────────────────────────
-# API – Cleanup
+# API – Scan Interactif & Import CSV
 # ──────────────────────────────────────────────
-def _get_script_path(script_name: str) -> str:
-    """Retourne le chemin absolu d'un script Python à la racine du projet."""
-    return str(PROJECT_ROOT / script_name)
+from indexer import DataCataloger
+import argparse
 
-
-@app.route("/api/cleanup/scan", methods=["POST"])
-def api_cleanup_scan():
-    """Lance cleaner.py en subprocess et retourne le rapport JSON."""
-    config_path = CONFIG_PATH
-    args_data = request.get_json(force=True) or {}
-    years = str(args_data.get("years", 3))
-
-    try:
-        result = subprocess.run(
-            ["python", _get_script_path("cleaner.py"),
-             "--config", config_path, "--years", years],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            cwd=str(PROJECT_ROOT)
-        )
-
-        if result.returncode != 0:
-            return jsonify({
-                "error": "cleaner.py a échoué",
-                "stderr": result.stderr[-2000:]
-            }), 500
-
-        # La dernière ligne stdout est le chemin du rapport
-        lines = [l for l in result.stdout.strip().splitlines() if l.strip()]
-        if not lines:
-            return jsonify({"error": "Aucun rapport généré"}), 500
-
-        report_path = Path(lines[-1].strip())
-        if not report_path.exists():
-            return jsonify({"error": f"Fichier rapport introuvable : {report_path}"}), 500
-
-        with open(report_path, "r", encoding="utf-8") as f:
-            report = json.load(f)
-
-        report["_report_file"] = report_path.name
-        return jsonify(report)
-
-    except subprocess.TimeoutExpired:
-        return jsonify({"error": "Le scan a dépassé le délai de 120 secondes"}), 504
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
-@app.route("/api/cleanup/delete", methods=["POST"])
-def api_cleanup_delete():
-    """
-    Supprime les fichiers sélectionnés.
-    Body JSON : { "paths": ["chemin1", "chemin2", ...] }
-    Après suppression physique, retire aussi les entrées :
-      - de l'index Elasticsearch
-      - du cache SQLite incrémental (reports/scan_cache.db)
-    """
-    import sqlite3 as _sqlite3
-    data = request.get_json(force=True)
-    paths = data.get("paths", [])
-    if not paths:
-        return jsonify({"error": "Liste de chemins vide"}), 400
-
-    deleted = []
-    errors  = []
-    total_size_freed = 0
-
-    for path_str in paths:
-        p = Path(path_str)
-        try:
-            size = p.stat().st_size if p.exists() else 0
-            p.unlink()
-            deleted.append(path_str)
-            total_size_freed += size
-        except Exception as e:
-            errors.append({"path": path_str, "error": str(e)})
-
-    if deleted:
-        doc_ids = [
-            hashlib.md5(os.path.normpath(p).encode("utf-8", errors="replace")).hexdigest()
-            for p in deleted
-        ]
-
-        # Bulk-delete ES des documents correspondants
-        try:
-            es = get_es()
-            idx = get_index()
-            bulk_body = [
-                {"delete": {"_index": idx, "_id": doc_id}}
-                for doc_id in doc_ids
-            ]
-            es.bulk(body=bulk_body)
-        except Exception as e:
-            errors.append({"path": "_elasticsearch_bulk_delete", "error": str(e)})
-
-        # Suppression du cache SQLite incrémental
-        try:
-            config = load_config()
-            cache_path = config.get("incremental", {}).get("cache_path", "reports/scan_cache.db")
-            db_file = PROJECT_ROOT / cache_path
-            if db_file.exists():
-                conn = _sqlite3.connect(str(db_file), timeout=10.0)
-                conn.executemany(
-                    "DELETE FROM file_cache WHERE path_hash = ?",
-                    [(doc_id,) for doc_id in doc_ids]
-                )
-                conn.commit()
-                conn.close()
-        except Exception as e:
-            errors.append({"path": "_sqlite_cache_delete", "error": str(e)})
-
-    return jsonify({
-        "deleted_count": len(deleted),
-        "total_size_freed_bytes": total_size_freed,
-        "total_size_freed_human": _human_size(total_size_freed),
-        "errors": errors
-    })
-
-
-# Routes /api/alerts supprimées (fonctionnalité retirée)
-
-
-# ──────────────────────────────────────────────
-# API – Vignettes (Thumbnails)
-# ──────────────────────────────────────────────
-SUPPORTED_EXTENSIONS = {
-    'images': {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff'},
-    'pdfs': {'.pdf'},
-    'videos': {'.mp4', '.avi', '.mkv', '.mov', '.wmv'}
+# État global du scan en tâche de fond
+scan_status = {
+    "status": "idle",  # "idle", "running", "success", "error"
+    "progress": "Aucun scan en cours",
+    "scanned_files": 0,
+    "last_run": None,
+    "error": None
 }
-THUMBNAIL_SIZE = (200, 200)
+scan_lock = threading.Lock()
 
-@app.route("/api/thumbnail")
-def api_thumbnail():
-    if not THUMBNAIL_LIBS_AVAILABLE:
-        return jsonify({"error": "Bibliothèques de vignettes non installées"}), 501
-    
-    path_str = request.args.get("path")
-    if not path_str:
-        return jsonify({"error": "Paramètre 'path' manquant"}), 400
-    
-    config = load_config()
-    thumb_cfg = config.get("thumbnails", {})
-    if not thumb_cfg.get("enabled", True):
-        return jsonify({"error": "Service de vignettes désactivé"}), 503
+def progress_callback(scanned_count, message, finished=False):
+    global scan_status
+    with scan_lock:
+        scan_status["scanned_files"] = scanned_count
+        scan_status["progress"] = message
+        if finished:
+            scan_status["status"] = "success"
+            scan_status["last_run"] = datetime.now().isoformat()
 
-    p = Path(path_str)
-    ext = p.suffix.lower()
-    
-    # Sécurité : Vérifier l'extension
-    is_supported = False
-    for cat in SUPPORTED_EXTENSIONS.values():
-        if ext in cat:
-            is_supported = True
-            break
-    if not is_supported:
-        return jsonify({"error": f"Extension non supportée : {ext}"}), 400
-
-    # Sécurité : Vérifier l'existence physique et la taille
-    if not p.exists():
-        return jsonify({"error": "Fichier introuvable sur le disque"}), 404
-        
-    max_size_mb = thumb_cfg.get("max_file_size_mb", 500)
-    if p.stat().st_size > max_size_mb * 1024 * 1024:
-        return jsonify({"error": f"Fichier trop volumineux (> {max_size_mb} Mo)"}), 413
-
-    # Sécurité : Anti path-traversal / Vérification ES
+def run_scan_in_background(path, label, recreate_index=False):
+    global scan_status
     try:
-        es = get_es()
-        doc_id = hashlib.md5(os.path.normpath(path_str).encode("utf-8", errors="replace")).hexdigest()
-        if not es.exists(index=get_index(), id=doc_id):
-            return jsonify({"error": "Accès refusé : fichier non indexé"}), 403
-    except Exception as e:
-        return jsonify({"error": f"Erreur validation ES : {str(e)}"}), 500
+        args = argparse.Namespace(full_rescan=recreate_index, source=label, dry_run=False, recreate_index=recreate_index)
 
-    # Gestion du cache
-    cache_dir = PROJECT_ROOT / thumb_cfg.get("cache_dir", "reports/thumbnails")
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cache_key = hashlib.md5(path_str.encode()).hexdigest() + ".jpg"
-    cache_path = cache_dir / cache_key
+        # Mettre à jour la source dans PostgreSQL au lieu de config.yml
+        conn = get_db_connection()
+        db.upsert_source(conn, label, path)
+        conn.close()
 
-    if cache_path.exists():
-        return send_file(str(cache_path), mimetype='image/jpeg')
-
-    # Génération
-    try:
-        success = False
-        if ext in SUPPORTED_EXTENSIONS['images']:
-            with Image.open(path_str) as img:
-                img.thumbnail(THUMBNAIL_SIZE)
-                # Conversion en RGB pour le JPEG (cas des PNG/GIF avec transparence)
-                if img.mode != 'RGB':
-                    img = img.convert('RGB')
-                img.save(str(cache_path), "JPEG", quality=85)
-                success = True
-        
-        elif ext in SUPPORTED_EXTENSIONS['pdfs']:
-            dpi = thumb_cfg.get("pdf_dpi", 72)
-            pages = pdf2image.convert_from_path(path_str, first_page=1, last_page=1, dpi=dpi)
-            if pages:
-                pages[0].thumbnail(THUMBNAIL_SIZE)
-                pages[0].save(str(cache_path), "JPEG")
-                success = True
-                
-        elif ext in SUPPORTED_EXTENSIONS['videos']:
-            ss = thumb_cfg.get("video_frame_second", 5)
-            # ffmpeg -i path -ss 5 -vframes 1 -vf scale=200:200 cache_path
-            cmd = [
-                "ffmpeg", "-y", "-i", path_str, 
-                "-ss", str(ss), "-vframes", "1", 
-                "-vf", f"scale={THUMBNAIL_SIZE[0]}:{THUMBNAIL_SIZE[1]}:force_original_aspect_ratio=decrease",
-                str(cache_path)
-            ]
-            # On cherche ffmpeg dans le PATH
-            result = subprocess.run(cmd, capture_output=True, timeout=15)
-            if result.returncode == 0:
-                success = True
-
-        if success:
-            return send_file(str(cache_path), mimetype='image/jpeg')
-        else:
-            return jsonify({"error": "Échec de la génération"}), 500
+        # Lancer le catalogage avec la source sous forme de dict
+        cataloger = DataCataloger(source={"label": label, "path": path}, args=args, progress_callback=progress_callback)
+        cataloger.run()
 
     except Exception as e:
-        return jsonify({"error": f"Erreur génération : {str(e)}"}), 500
+        import traceback
+        traceback.print_exc()
+        with scan_lock:
+            scan_status["status"] = "error"
+            scan_status["error"] = str(e)
+            scan_status["progress"] = f"Erreur critique : {str(e)}"
+
+@app.route("/api/scan/run", methods=["POST"])
+def api_scan_run():
+    """
+    Lance un scan d'indexation sur un dossier.
+    Sécurisé : Détecte les conflits de chemins (identiques, parents, enfants).
+    """
+    global scan_status
+    data = request.get_json(force=True) or {}
+    path = data.get("path")
+    label = data.get("label")
+    recreate_index = data.get("recreate_index", False)
+
+    if not path or not label:
+        return jsonify({"error": "Paramètres 'path' et 'label' requis"}), 400
+
+    path = os.path.normpath(path)
+
+    # Vérification des conflits de chemins
+    try:
+        conn = get_db_connection()
+        conflict = db.check_path_conflict(conn, path, label)
+        conn.close()
+    except Exception as e:
+        return jsonify({"error": f"Erreur de base de données : {str(e)}"}), 500
+
+    actual_label = label
+    actual_path = path
+
+    if conflict:
+        conflict_type = conflict["conflict_type"]
+        existing_label = conflict["existing_label"]
+        existing_path = conflict["existing_path"]
+
+        if conflict_type == "identical":
+            # Même chemin exact : on met à jour la source existante (fusion/merge)
+            actual_label = existing_label
+            actual_path = existing_path
+            app.logger.info(f"Scan fusionné : le chemin {path} correspond exactement à la source existante '{existing_label}'")
+        elif conflict_type in ("nested", "parent"):
+            # Conflit d'imbrication ou d'englobement : on bloque pour éviter les doublons
+            return jsonify({
+                "error": conflict["message"],
+                "conflict": True,
+                "conflict_type": conflict_type,
+                "existing_source": {
+                    "label": existing_label,
+                    "path": existing_path
+                }
+            }), 409
+
+    with scan_lock:
+        if scan_status["status"] == "running":
+            return jsonify({"error": "Un scan est déjà en cours d'exécution"}), 409
+
+        scan_status["status"] = "running"
+        scan_status["progress"] = f"Initialisation du scan pour {actual_label}..."
+        scan_status["scanned_files"] = 0
+        scan_status["error"] = None
+
+    t = threading.Thread(target=run_scan_in_background, args=(actual_path, actual_label, recreate_index))
+    t.daemon = True
+    t.start()
+
+    if conflict and conflict_type == "identical":
+        return jsonify({
+            "ok": True,
+            "message": conflict["message"],
+            "conflict": True,
+            "conflict_type": "identical",
+            "action_taken": "merged_into_existing",
+            "merged_label": existing_label
+        })
+
+    return jsonify({"ok": True, "message": "Scan démarré en arrière-plan"})
+
+@app.route("/api/scan/status")
+def api_scan_status():
+    with scan_lock:
+        return jsonify(scan_status)
+
+@app.route("/api/import/csv", methods=["POST"])
+def api_import_csv():
+    if 'file' not in request.files:
+        return jsonify({"error": "Fichier CSV requis (clé 'file')"}), 400
+
+    file = request.files['file']
+    if file.filename == '':
+        return jsonify({"error": "Fichier CSV vide"}), 400
+
+    try:
+        stream = io.StringIO(file.stream.read().decode("utf-8"), newline="")
+        reader = csv.DictReader(stream)
+
+        required = {"nom_fichier", "chemin_complet", "taille", "nas_origine"}
+        headers = set(reader.fieldnames or [])
+        missing = required - headers
+        if missing:
+            return jsonify({"error": f"Colonnes requises manquantes dans le CSV : {list(missing)}"}), 400
+
+        now = datetime.now()
+        insert_list = []
+        imported_count = 0
+        imported_nas_names = set()
+
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            for row in reader:
+                nom = row.get("nom_fichier")
+                chemin = row.get("chemin_complet")
+                taille_str = row.get("taille", "0")
+                nas = row.get("nas_origine")
+                if nas:
+                    imported_nas_names.add(nas)
+                ext = row.get("extension", "")
+                if not ext and nom:
+                    _, ext = os.path.splitext(nom)
+                ext = ext.lower().lstrip(".")
+
+                try:
+                    taille = int(taille_str)
+                except ValueError:
+                    taille = 0
+
+                mtime_str = row.get("date_modification")
+                mtime_dt = now
+                if mtime_str:
+                    try:
+                        mtime_dt = datetime.fromisoformat(mtime_str)
+                    except ValueError:
+                        try:
+                            mtime_dt = datetime.strptime(mtime_str, "%Y-%m-%d %H:%M:%S")
+                        except ValueError:
+                            pass
+
+                ctime_str = row.get("date_creation")
+                ctime_dt = mtime_dt
+                if ctime_str:
+                    try:
+                        ctime_dt = datetime.fromisoformat(ctime_str)
+                    except ValueError:
+                        try:
+                            ctime_dt = datetime.strptime(ctime_str, "%Y-%m-%d %H:%M:%S")
+                        except ValueError:
+                            pass
+
+                owner = row.get("proprietaire", "imported")
+                tags_str = row.get("tags", "")
+                tags = [t.strip() for t in tags_str.split(",") if t.strip()] if tags_str else []
+
+                norm_path = os.path.normpath(chemin)
+                doc_id = hashlib.md5(norm_path.encode('utf-8', errors='replace')).hexdigest()
+
+                insert_list.append((
+                    doc_id, nom, chemin, taille, ext, mtime_dt, ctime_dt, now,
+                    owner, nas, taille == 0, tags, now
+                ))
+                imported_count += 1
+
+                if len(insert_list) >= 1000:
+                    query = """
+                    INSERT INTO files (id, nom_fichier, chemin_complet, taille, extension, date_modification, date_creation, date_indexation, proprietaire, nas_origine, est_vide, tags, last_seen)
+                    VALUES %s
+                    ON CONFLICT (id) DO UPDATE SET
+                        nom_fichier = EXCLUDED.nom_fichier,
+                        chemin_complet = EXCLUDED.chemin_complet,
+                        taille = EXCLUDED.taille,
+                        extension = EXCLUDED.extension,
+                        date_modification = EXCLUDED.date_modification,
+                        date_creation = EXCLUDED.date_creation,
+                        date_indexation = EXCLUDED.date_indexation,
+                        proprietaire = EXCLUDED.proprietaire,
+                        est_vide = EXCLUDED.est_vide,
+                        tags = EXCLUDED.tags,
+                        last_seen = EXCLUDED.last_seen
+                    """
+                    execute_values(cur, query, insert_list)
+                    insert_list.clear()
+
+            if insert_list:
+                query = """
+                INSERT INTO files (id, nom_fichier, chemin_complet, taille, extension, date_modification, date_creation, date_indexation, proprietaire, nas_origine, est_vide, tags, last_seen)
+                VALUES %s
+                ON CONFLICT (id) DO UPDATE SET
+                    nom_fichier = EXCLUDED.nom_fichier,
+                    chemin_complet = EXCLUDED.chemin_complet,
+                    taille = EXCLUDED.taille,
+                    extension = EXCLUDED.extension,
+                    date_modification = EXCLUDED.date_modification,
+                    date_creation = EXCLUDED.date_creation,
+                    date_indexation = EXCLUDED.date_indexation,
+                    proprietaire = EXCLUDED.proprietaire,
+                    est_vide = EXCLUDED.est_vide,
+                    tags = EXCLUDED.tags,
+                    last_seen = EXCLUDED.last_seen
+                """
+                execute_values(cur, query, insert_list)
+
+            # Enregistrer les sources importées et mettre à jour leurs statistiques
+            for nas_name in imported_nas_names:
+                cur.execute("SELECT COUNT(*) FROM files WHERE nas_origine = %s", (nas_name,))
+                cnt = cur.fetchone()[0]
+                cur.execute("""
+                    INSERT INTO nas_sources (label, path, last_scan, file_count, updated_at)
+                    VALUES (%s, 'Import CSV', NOW(), %s, NOW())
+                    ON CONFLICT (label) DO UPDATE SET
+                        file_count = EXCLUDED.file_count,
+                        updated_at = NOW()
+                """, (nas_name, cnt))
+
+            conn.commit()
+        conn.close()
+
+        return jsonify({"ok": True, "imported_count": imported_count})
+
+    except Exception as e:
+        return jsonify({"error": f"Erreur lors de l'import CSV : {str(e)}"}), 500
 
 
-@app.route("/api/thumbnail/cache", methods=["DELETE"])
-def api_thumbnail_cache_purge():
-    config = load_config()
-    cache_dir = PROJECT_ROOT / config.get("thumbnails", {}).get("cache_dir", "reports/thumbnails")
-    if not cache_dir.exists():
-        return jsonify({"count": 0})
-    
-    count = 0
-    for f in cache_dir.glob("*.jpg"):
-        try:
-            f.unlink()
-            count += 1
-        except:
-            continue
-    return jsonify({"count": count})
-
-
-
-
-
-
-
-
-# Route /api/config/alerts supprimée (fonctionnalité retirée)
-
-
-# ──────────────────────────────────────────────
-# Entrée
-# ──────────────────────────────────────────────
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="127.0.0.1", port=port, debug=False)

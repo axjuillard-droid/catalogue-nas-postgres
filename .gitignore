@@ -13,6 +13,7 @@ env/
 
 # !! IMPORTANT : .env contient des secrets — ne JAMAIS committer !!
 .env
+.env.*
 
 # ── Rapports générés (données personnelles) ──
 reports/snapshots/*.json
@@ -44,3 +45,14 @@ semantic/models/            # Modèles ML volumineux (~90 Mo+)
 
 # ── Docker ──────────────────────────────
 .docker/
+
+# ── PyInstaller & builds ────────────────
+dist/
+build/
+
+# ── Graphify ────────────────────────────
+graphify-out/
+
+# ── AI Agents ───────────────────────────
+.agents/
+
