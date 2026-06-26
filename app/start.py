@@ -22,9 +22,6 @@ def open_browser():
     webbrowser.open("http://localhost:5000")
 
 def main():
-    # Créer les répertoires nécessaires
-    (PROJECT_ROOT / "reports" / "snapshots").mkdir(parents=True, exist_ok=True)
-
     # Tentative de connexion auto si DATABASE_URL est définie (mode test/CI)
     db_url = get_db_url()
     if db_url:

@@ -1,134 +1,119 @@
-# 📖 Guide d'utilisation — Catalogue de Données NAS (Version PostgreSQL Exécutable)
+# 📖 Guide d'utilisation — Catalogue de Données NAS (Version PostgreSQL Aéronavale)
 
-Ce guide documente **étape par étape** comment configurer, lancer et exploiter le système de catalogue en version application de bureau autonome (.exe) connectée à une base de données PostgreSQL.
-
----
-
-## Architecture de l'Application
-
-L'application est packagée sous forme d'exécutable autonome pour Windows (`nas_catalog.exe`).
-- **Serveur web intégré** : Flask tourne en tâche de fond sur `http://localhost:5000`.
-- **Base de données** : Connexion réseau directe à **PostgreSQL** (aucun moteur Elasticsearch ou Kibana n'est requis).
-- **Zéro installation Python** : L'exécutable intègre toutes les librairies requises (incluant l'indexeur, le nettoyeur, la gestion des images Pillow, et le driver PostgreSQL).
-
----
-
-## Étape 1 — Préparer la Base de Données PostgreSQL
-
-L'application requiert une base de données PostgreSQL accessible sur le réseau.
-
-### Option A : Lancer rapidement via Docker (Recommandé pour test)
-Si vous disposez de Docker Desktop, exécutez la commande suivante pour démarrer une instance locale :
-
-```powershell
-docker run --name nas-postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=nas_catalog -p 5432:5432 -d postgres
-```
-
-### Option B : Utiliser un serveur PostgreSQL existant
-Il vous suffit de créer une base de données vide (ex: `nas_catalog`) sur votre serveur PostgreSQL. L'exécutable se chargera d'initialiser automatiquement le schéma (tables, index) au premier démarrage.
-  
----
-
-## Étape 2 — Démarrer le Catalogue
-
-1. Téléchargez ou copiez le fichier `nas_catalog.exe` dans le dossier de votre choix.
-2. Double-cliquez sur `nas_catalog.exe` (ou lancez-le depuis un terminal).
-
-### Comportement au premier démarrage :
-- Un fichier `config.yml` par défaut est automatiquement généré à côté du fichier `.exe`.
-- Un dossier `reports/` (contenant les snapshots et les vignettes de cache) est créé.
-- Votre navigateur par défaut s'ouvre automatiquement sur : **http://localhost:5000**.
-
----
-
-## Étape 3 — Configurer la Connexion et les Dossiers
-
-Ouvrez le fichier `config.yml` généré à côté de l'exécutable pour ajuster les paramètres :
-
-```yaml
-database:
-  # Renseignez ici l'URL de connexion à votre base PostgreSQL
-  url: "postgresql://postgres:postgres@localhost:5432/nas_catalog"
-
-nas_sources: []  # Vous pouvez ajouter vos dossiers ici ou directement depuis l'interface web !
-
-options:
-  calculate_hash: false # Activer à true si vous souhaitez calculer l'empreinte MD5 (plus lent)
-  scan_threads: 4
-
-incremental:
-  enabled: true
-  cleanup_deleted: true
-
-thumbnails:
-  enabled: false # Activer à true pour générer des miniatures (images/PDF)
-  cache_dir: "reports/thumbnails"
-  max_file_size_mb: 500
-  pdf_dpi: 72
-```
+Ce guide documente **étape par étape** comment configurer, lancer, développer et exploiter le système de catalogue. 
 
 > [!NOTE]
-> Après avoir modifié la configuration de la base de données dans le fichier `config.yml`, fermez la console du programme et relancez `nas_catalog.exe` pour appliquer les nouveaux paramètres de connexion.
+> **Sécurité (Conformité SSI Aéronavale)** :
+> Cette version du catalogue a été durcie pour respecter des normes strictes de sécurité. Les fonctionnalités d'écritures locales superflues (vignettes de prévisualisation, snapshots au format JSON, rapports locaux) et les liaisons réseau sortantes (alertes e-mails SMTP, exécution de scripts externes via subprocess) ont été retirées ou centralisées de manière sécurisée en base de données.
 
 ---
 
-## Étape 4 — Indexation et Alimentation des Données
+## 🏗️ Architecture du Projet
 
-Vous disposez de deux méthodes interactives pour injecter des métadonnées dans votre catalogue directement depuis l'interface web (onglet **⚙️ Scan & Import**) :
-
-### Méthode 1 : Lancer un scan en direct
-1. Saisissez le **Chemin absolu** du dossier local ou réseau à indexer (ex: `D:/Partage/Photos` ou `\\ServeurNAS\Documents`).
-2. Saisissez un **Nom de source (Label)** (ex: `nas_photo`).
-3. Cochez **Forcer un scan complet** si vous souhaitez ignorer le cache incrémental.
-4. Cliquez sur **Démarrer le scan**. Un indicateur visuel affiche la progression en temps réel.
-
-### Méthode 2 : Importer un inventaire CSV
-Si vous disposez déjà d'un fichier CSV listant des fichiers, vous pouvez l'importer en un clic :
-1. Faites glisser votre fichier CSV dans la zone d'import.
-2. Le CSV doit posséder au minimum les colonnes suivantes :
-   - `chemin_complet` (chemin absolu du fichier)
-   - `taille` (en octets)
-   - `nas_origine` (nom du NAS / de la source)
-   - *Optionnel* : `nom_fichier`, `extension`, `date_modification`, `tags` (séparés par des virgules)
-3. Cliquez sur **Importer le CSV**.
+* **Frontend** : Application mono-page (SPA) moderne construite en **React 18**, **TypeScript**, et **Tailwind CSS**. Elle est gérée en développement par **Vite**.
+* **Backend** : API REST développée en **Python** avec le framework **Flask**. En production, l'application est servie de manière stable par le serveur WSGI **Gunicorn**.
+* **Base de données (Centralisée)** : **PostgreSQL** stocke l'intégralité des métadonnées des fichiers, le cache d'indexation incrémental, l'historique d'évolution (snapshots) et la configuration applicative. Aucun stockage ou cache local n'est utilisé sur la machine de l'utilisateur.
 
 ---
 
-## Étape 5 — Rechercher et Naviguer dans le Catalogue
+## 🛠️ Mode Développement (Live Reload & Flexibilité)
 
-Ouvrez l'interface sur **http://localhost:5000** :
+C'est le mode recommandé pendant les phases de modification du code. Il permet d'avoir le rafraîchissement automatique à chaud de l'interface et du serveur.
 
-### 📊 Tableau de bord
-Affiche la synthèse de vos volumes : volume total indexé, nombre total de fichiers, proportion de fichiers vides, top des extensions de fichiers et répartition par source d'origine.
+### Étape 1 : Démarrer la base de données de test (PostgreSQL)
+Si vous utilisez Docker localement pour vos tests, lancez l'instance PostgreSQL avec Docker Compose :
+```powershell
+docker compose -f docker-compose.dev.yml up -d
+```
+*La base de données PostgreSQL sera disponible sur `localhost:5432` avec les identifiants configurés dans votre fichier `.env.dev`.*
 
-### 🔍 Recherche multicritères
-- Recherche plein texte instantanée dans les noms et chemins de fichiers.
-- Filtres avancés par extension, source d'origine, présence de tags, ou fichiers vides (taille 0).
-- Tri instantané par taille, date de modification ou nom.
-- **Gestion des tags** : Cliquez sur le bouton `+` à côté d'une ligne pour associer des étiquettes personnalisées (`important`, `projet_termine`, `a_verifier`).
-- **Export CSV** : Exportez vos résultats de recherche filtrés (jusqu'à 50 000 lignes) au format CSV lisible sous Excel.
+### Étape 2 : Configurer les variables d'environnement
+Faites une copie du fichier d'exemple pour créer votre configuration locale :
+```powershell
+Copy-Item .env.example .env
+```
+Ajustez les valeurs de connexion PostgreSQL si nécessaire dans votre fichier `.env` ou `.env.dev`.
 
-### ⚖️ Fichiers lourds
-Affiche les 10, 20 ou 50 fichiers les plus volumineux du catalogue pour identifier rapidement les cibles de nettoyage, filtrables par NAS.
+### Étape 3 : Lancer le Backend Python (Flask)
+Depuis la racine du projet :
+```powershell
+python app/start.py
+```
+*Le backend Flask démarre et se met à l'écoute des requêtes API sur [http://localhost:5000](http://localhost:5000).*
 
-### 🧹 Nettoyage intelligent
-Cliquez sur **Analyser maintenant** pour détecter 5 catégories de fichiers inutiles en une seule passe :
-- **Fichiers vides** : Fichiers de 0 octet.
-- **Doublons** : Fichiers ayant exactement les mêmes noms et tailles.
-- **Extensions parasites** : Fichiers temporaires ou résiduels (`.tmp`, `.log`, `.bak`, `.lnk`).
-- **Fichiers anciens** : Non modifiés depuis plus de N ans (seuil personnalisable).
-- **Fichiers très petits** : Fichiers de moins de 1 Ko hors extensions utiles.
+### Étape 4 : Lancer le Frontend React (Vite)
+Dans un autre terminal :
+```powershell
+cd app/frontend
+npm install      # Lors de la première installation
+npm run dev
+```
+*Vite démarre son serveur de développement sur [http://localhost:5173](http://localhost:5173).*
 
-*Suppression* : Cochez les lignes suspectes et cliquez sur **Supprimer la sélection** pour les effacer physiquement du disque et mettre à jour la base PostgreSQL en une seule opération.
+👉 **Utilisation** : Ouvrez votre navigateur sur **[http://localhost:5173](http://localhost:5173)**. Toute modification apportée au code frontend sera immédiatement visible à l'écran sans rafraîchir manuellement la page.
 
 ---
 
-## Résolution des Problèmes Courants
+## 🚀 Mode Production & Compilation (.exe autonome)
+
+Ce mode est utilisé pour le déploiement final. Il compile le frontend et le backend dans un exécutable Windows unique et indépendant, ne nécessitant aucune installation de Python ou Node.js sur le poste cible.
+
+### Étape 1 : Compiler le Frontend React
+Pour intégrer la version finale de l'interface au package, compilez le code frontend :
+```powershell
+cd app/frontend
+npm run build
+```
+*Vite génère les fichiers statiques de production dans le répertoire `app/static/dist/`.*
+
+### Étape 2 : Packager l'application avec PyInstaller
+Revenez à la racine du projet et compilez l'application en utilisant le fichier de configuration de packaging :
+```powershell
+pyinstaller nas_catalog.spec --clean
+```
+*Cette commande produit l'exécutable autonome final dans le dossier `dist/nas_catalog.exe`.*
+
+### Étape 3 : Lancer l'application de bureau
+Double-cliquez sur `dist/nas_catalog.exe` (ou exécutez-le dans votre terminal) :
+```powershell
+./dist/nas_catalog.exe
+```
+* Le serveur Flask intégré démarre en tâche de fond sur le port `5000`.
+* Votre navigateur par défaut s'ouvre automatiquement sur **[http://localhost:5000](http://localhost:5000)**.
+* **Liaison de données** : Lors du premier démarrage de la session, saisissez l'URL de votre base PostgreSQL centralisée dans la page de garde (ex. : `postgresql://postgres:postgres@localhost:5432/nas_catalog`). L'application se connecte, valide la structure de la base et ouvre l'interface complète.
+
+---
+
+## 🔍 Exploration des Fonctionnalités
+
+### 📊 Tableau de bord (Dashboard)
+Affiche les indicateurs globaux du volume indexé (nombre de fichiers scannés, volume total cumulé en To/Go, fichiers vides, répartition par extension et par source).
+
+### ⚙️ Scan & Import (Alimentation)
+Vous disposez de deux méthodes pour ajouter des fichiers dans votre catalogue centralisé :
+1. **Lancement d'un Scan en direct** : Saisissez le chemin absolu d'un dossier local ou réseau (ex: `D:/Partage/Documents` ou `\\ServeurNAS\Archives`) et attribuez-lui un label. Cliquez sur "Démarrer".
+   * *Indexation incrémentale* : L'indexeur détecte les fichiers modifiés et évite de réindexer les fichiers intacts en comparant leurs métadonnées avec la base de données.
+   * *Nettoyage intelligent* : Les fichiers physiquement retirés d'un dossier sont automatiquement supprimés du catalogue en base de données en fin de scan.
+   * *Sécurité des chemins* : Le système bloque automatiquement les scans de chemins imbriqués ou parents d'une source existante pour éviter les doublons.
+2. **Import de données CSV** : Téléversez un fichier CSV listant des inventaires de fichiers pour peupler rapidement le catalogue de métadonnées.
+
+### 🔎 Recherche & Tags
+* Recherche textuelle floue instantanée sur les noms et chemins de fichiers.
+* Filtres multicritères par source d'origine, par extension et par étiquettes (tags).
+* **Gestion des tags** : Cliquez sur le bouton `+` à côté d'une ligne pour associer des mots-clés (`important`, `projet_termine`, `a_verifier`). Les tags sont persistés sous forme de tableaux SQL dans PostgreSQL pour une indexation ultra-rapide.
+* **Export CSV** : Exportez vos résultats filtrés (jusqu'à 50 000 lignes) dans un fichier CSV lisible sous Excel.
+
+### ⚖️ Fichiers lourds & Nettoyage
+* Identifiez les 10, 20 ou 50 fichiers les plus volumineux par source NAS pour cibler les nettoyages.
+* Lancez des requêtes d'analyse SQL pour repérer en un clic les doublons (même nom et même taille), les fichiers vides (0 octet) et les extensions temporaires parasites.
+
+---
+
+## 🛠️ Résolution des problèmes courants
 
 | Symptôme | Cause probable | Solution |
 |---|---|---|
-| **L'exécutable se ferme tout de suite au lancement** | Port 5000 déjà utilisé | Libérez le port 5000 ou définissez la variable d'environnement `PORT` à une autre valeur avant de lancer l'exécutable. |
-| **"Impossible d'initialiser PostgreSQL" au démarrage** | Le serveur PostgreSQL est éteint ou l'URL est erronée | Assurez-vous que le serveur PostgreSQL est démarré. Vérifiez l'URL dans `config.yml`. |
-| **Erreur d'encodage Unicode au lancement** | Console Windows non compatible UTF-8 | L'exécutable a été corrigé pour n'afficher que des caractères ASCII standard sur la console Windows. Relancez l'exécutable. |
-| **Le scan de dossier échoue** | Permissions d'accès insuffisantes sur le dossier cible | Lancez `nas_catalog.exe` avec des privilèges suffisants ou assurez-vous que les partages réseau sont montés sur Windows. |
-| **La suppression de doublons échoue** | Fichiers en cours d'utilisation ou en lecture seule | Fermez l'application qui utilise le fichier cible et réessayez. |
+| **L'exécutable ou start.py se ferme aussitôt** | Le port `5000` est déjà utilisé sur le PC. | Définissez une variable d'environnement `PORT` différente (ex: `set PORT=8080`) avant de lancer l'application. |
+| **Erreur de connexion PostgreSQL** | Le serveur PostgreSQL est éteint ou l'URL de connexion est incorrecte. | Vérifiez que le conteneur PostgreSQL est bien actif (`docker ps`). Assurez-vous d'avoir saisi la bonne URL sur la page de liaison. |
+| **"ModuleNotFoundError" au lancement de start.py** | Les dépendances Python ne sont pas installées dans votre environnement de dev. | Exécutez `pip install -r app/requirements.txt` ou relancez le script d'installation automatique `./install.ps1`. |
+| **Les modifications du frontend React ne s'affichent pas sur le port 5000** | Vous n'avez pas re-compilé le frontend en production. | Lancez `npm run build` dans le dossier frontend pour mettre à jour les fichiers statiques de production. En développement, utilisez le port `5173` lancé via `npm run dev`. |
