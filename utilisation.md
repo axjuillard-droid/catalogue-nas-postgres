@@ -26,7 +26,7 @@ docker run --name nas-postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=nas_
 
 ### Option B : Utiliser un serveur PostgreSQL existant
 Il vous suffit de créer une base de données vide (ex: `nas_catalog`) sur votre serveur PostgreSQL. L'exécutable se chargera d'initialiser automatiquement le schéma (tables, index) au premier démarrage.
-
+  
 ---
 
 ## Étape 2 — Démarrer le Catalogue

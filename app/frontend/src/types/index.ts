@@ -47,8 +47,8 @@ export interface SearchResult {
 // Interfaces pour les requêtes de recherche et autres onglets à venir...
 export interface SearchParams {
   q?: string;
-  source?: string;
-  ext?: string;
+  source?: string[];
+  ext?: string[];
   empty?: boolean;
   tags?: string[];
   sort?: string;

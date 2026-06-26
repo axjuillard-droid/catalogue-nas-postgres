@@ -8,7 +8,7 @@ import io
 import csv
 import json
 import hashlib
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from flask import Flask, jsonify, request, Response, stream_with_context, send_from_directory, send_file
 import sys
@@ -895,6 +895,204 @@ def api_import_csv():
 
     except Exception as e:
         return jsonify({"error": f"Erreur lors de l'import CSV : {str(e)}"}), 500
+
+
+# ──────────────────────────────────────────────
+# API – Mode Nettoyage (Cleanup Scan)
+# ──────────────────────────────────────────────
+@app.route("/api/cleanup/scan", methods=["POST"])
+def api_cleanup_scan():
+    try:
+        data = request.get_json(force=True) or {}
+        years = int(data.get("years", 2))
+        nas = data.get("nas", [])
+        if not isinstance(nas, list):
+            nas = []
+    except Exception:
+        years = 2
+        nas = []
+
+    cutoff_date = datetime.now() - timedelta(days=years * 365)
+
+    nas_clause = ""
+    nas_params = []
+    if nas:
+        nas_clause = " AND nas_origine = ANY(%s)"
+        nas_params = [nas]
+
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            # 1. Fichiers vides
+            vides_query = f"""
+                SELECT chemin_complet, taille, extension, date_modification, nas_origine
+                FROM files
+                WHERE taille = 0 {nas_clause}
+                ORDER BY date_modification DESC
+                LIMIT 1000
+            """
+            cur.execute(vides_query, nas_params)
+            vides_files = []
+            for row in cur.fetchall():
+                vides_files.append({
+                    "chemin": row[0],
+                    "taille": row[1],
+                    "extension": row[2],
+                    "date_modification": row[3].isoformat() if row[3] else None,
+                    "nas_origine": row[4]
+                })
+
+            # 2. Doublons (Regroupement taille + nom de fichier)
+            doublons_query = f"""
+                WITH dups AS (
+                    SELECT nom_fichier, taille
+                    FROM files
+                    WHERE taille > 0 {nas_clause}
+                    GROUP BY nom_fichier, taille
+                    HAVING COUNT(*) > 1
+                    ORDER BY taille DESC
+                    LIMIT 100
+                )
+                SELECT f.chemin_complet, f.taille, f.extension, f.date_modification, f.nas_origine, f.nom_fichier
+                FROM files f
+                JOIN dups d ON f.nom_fichier = d.nom_fichier AND f.taille = d.taille
+                WHERE 1=1 {nas_clause.replace("nas_origine", "f.nas_origine")}
+                ORDER BY f.taille DESC, f.nom_fichier, f.chemin_complet
+            """
+            cur.execute(doublons_query, nas_params + nas_params)
+            
+            doublons_groups = {}
+            total_dup_files = 0
+            total_dup_size = 0
+            for row in cur.fetchall():
+                chemin, size, ext, mtime, nas_name, name = row
+                key = f"{name} ({_human_size(size)})"
+                if key not in doublons_groups:
+                    doublons_groups[key] = {
+                        "key": key,
+                        "count": 0,
+                        "files": []
+                    }
+                doublons_groups[key]["count"] += 1
+                doublons_groups[key]["files"].append({
+                    "chemin": chemin,
+                    "taille": size,
+                    "extension": ext,
+                    "date_modification": mtime.isoformat() if mtime else None,
+                    "nas_origine": nas_name
+                })
+                total_dup_files += 1
+
+            # Espace récupérable = somme des (tailles * (nombre de copies - 1))
+            for g in doublons_groups.values():
+                if g["count"] > 1:
+                    group_size = g["files"][0]["taille"]
+                    total_dup_size += group_size * (g["count"] - 1)
+
+            # 3. Extensions parasites
+            parasite_exts = ('tmp', 'temp', 'bak', 'log', 'old', 'db', 'ds_store')
+            parasites_query = f"""
+                SELECT chemin_complet, taille, extension, date_modification, nas_origine
+                FROM files
+                WHERE LOWER(extension) IN %s {nas_clause}
+                ORDER BY taille DESC
+                LIMIT 1000
+            """
+            cur.execute(parasites_query, (parasite_exts,) + tuple(nas_params))
+            parasites_files = []
+            parasites_size = 0
+            for row in cur.fetchall():
+                parasites_files.append({
+                    "chemin": row[0],
+                    "taille": row[1],
+                    "extension": row[2],
+                    "date_modification": row[3].isoformat() if row[3] else None,
+                    "nas_origine": row[4]
+                })
+                parasites_size += row[1]
+
+            # 4. Fichiers anciens
+            anciens_query = f"""
+                SELECT chemin_complet, taille, extension, date_modification, nas_origine
+                FROM files
+                WHERE date_modification < %s {nas_clause}
+                ORDER BY date_modification ASC
+                LIMIT 1000
+            """
+            cur.execute(anciens_query, (cutoff_date,) + tuple(nas_params))
+            anciens_files = []
+            anciens_size = 0
+            for row in cur.fetchall():
+                anciens_files.append({
+                    "chemin": row[0],
+                    "taille": row[1],
+                    "extension": row[2],
+                    "date_modification": row[3].isoformat() if row[3] else None,
+                    "nas_origine": row[4]
+                })
+                anciens_size += row[1]
+
+            # 5. Très petits fichiers (1 à 100 o)
+            petits_query = f"""
+                SELECT chemin_complet, taille, extension, date_modification, nas_origine
+                FROM files
+                WHERE taille > 0 AND taille <= 100 {nas_clause}
+                ORDER BY taille ASC
+                LIMIT 1000
+            """
+            cur.execute(petits_query, nas_params)
+            petits_files = []
+            petits_size = 0
+            for row in cur.fetchall():
+                petits_files.append({
+                    "chemin": row[0],
+                    "taille": row[1],
+                    "extension": row[2],
+                    "date_modification": row[3].isoformat() if row[3] else None,
+                    "nas_origine": row[4]
+                })
+                petits_size += row[1]
+
+        conn.close()
+
+        total_candidates = len(vides_files) + total_dup_files + len(parasites_files) + len(anciens_files) + len(petits_files)
+
+        response_data = {
+            "summary": {
+                "total_candidates": total_candidates
+            },
+            "categories": {
+                "fichiers_vides": {
+                    "count": len(vides_files),
+                    "total_size_bytes": 0,
+                    "files": vides_files
+                },
+                "doublons": {
+                    "count": total_dup_files,
+                    "total_size_bytes": total_dup_size,
+                    "groups": list(doublons_groups.values())
+                },
+                "extensions_parasites": {
+                    "count": len(parasites_files),
+                    "total_size_bytes": parasites_size,
+                    "files": parasites_files
+                },
+                "non_modifies_anciens": {
+                    "count": len(anciens_files),
+                    "total_size_bytes": anciens_size,
+                    "files": anciens_files
+                },
+                "tres_petits": {
+                    "count": len(petits_files),
+                    "total_size_bytes": petits_size,
+                    "files": petits_files
+                }
+            }
+        }
+        return jsonify(response_data)
+
+    except Exception as e:
+        return jsonify({"error": f"Erreur d'analyse de nettoyage : {str(e)}"}), 500
 
 
 if __name__ == "__main__":

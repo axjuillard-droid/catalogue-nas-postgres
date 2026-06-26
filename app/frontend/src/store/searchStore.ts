@@ -6,13 +6,15 @@ interface SearchState extends SearchParams {
   setFilters: (filters: Partial<SearchParams>) => void;
   setPage: (page: number) => void;
   toggleTag: (tag: string) => void;
+  toggleSource: (source: string) => void;
+  toggleExtension: (ext: string) => void;
   reset: () => void;
 }
 
 const initialState: SearchParams = {
   q: '',
-  source: '',
-  ext: '',
+  source: [],
+  ext: [],
   empty: false,
   tags: [],
   sort: 'date_modification',
@@ -35,6 +37,21 @@ export const useSearchStore = create<SearchState>((set) => ({
       return { tags: tags.filter(t => t !== tag), from: 0 };
     }
     return { tags: [...tags, tag], from: 0 };
+  }),
+  toggleSource: (src) => set((state) => {
+    const source = state.source || [];
+    if (source.includes(src)) {
+      return { source: source.filter(s => s !== src), from: 0 };
+    }
+    return { source: [...source, src], from: 0 };
+  }),
+  toggleExtension: (extension) => set((state) => {
+    const ext = state.ext || [];
+    const formatted = extension.toLowerCase().replace(/^\./, '');
+    if (ext.includes(formatted)) {
+      return { ext: ext.filter(e => e !== formatted), from: 0 };
+    }
+    return { ext: [...ext, formatted], from: 0 };
   }),
   reset: () => set(initialState)
 }));

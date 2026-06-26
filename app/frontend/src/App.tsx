@@ -5,6 +5,7 @@ import { SearchTab } from './components/features/search/SearchTab';
 import { HeavyFilesTab } from './components/features/heavy/HeavyFilesTab';
 import { EvolutionTab } from './components/features/evolution/EvolutionTab';
 import { ConfigTab } from './components/features/config/ConfigTab';
+import { CleanupTab } from './components/features/cleanup/CleanupTab';
 import { GatePage } from './components/features/gate/GatePage';
 import { fetchDBStatus } from './api/db';
 import { Spinner } from './components/ui/Spinner';
@@ -45,6 +46,7 @@ const App = () => {
       {currentTab === 'dashboard' && <DashboardInfo />}
       {currentTab === 'search' && <SearchTab />}
       {currentTab === 'heaviest' && <HeavyFilesTab />}
+      {currentTab === 'cleanup' && <CleanupTab />}
       {currentTab === 'evolution' && <EvolutionTab />}
       {currentTab === 'config' && <ConfigTab />}
     </Layout>

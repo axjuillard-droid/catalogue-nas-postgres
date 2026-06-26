@@ -1,8 +1,9 @@
-import { useState } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { fetchCleanupScan, deleteCleanupFiles } from '../../../api/cleanup';
+import { useState, useRef, useEffect } from 'react';
+import { useMutation } from '@tanstack/react-query';
+import { fetchCleanupScan } from '../../../api/cleanup';
+import { useSources } from '../../../hooks/useSearch';
 import { Spinner } from '../../ui/Spinner';
-import { Copy, Download, AlertCircle } from 'lucide-react';
+import { Copy, Download, AlertCircle, ChevronDown } from 'lucide-react';
 
 const CATEGORY_META: Record<string, { icon: string, name: string, color: string }> = {
   fichiers_vides:       { icon:'❌', name:'Fichiers vides',         color:'text-danger' },
@@ -26,48 +27,84 @@ const fmtDate = (d?: string) => {
   return new Date(d).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: 'numeric' });
 };
 
+const CleanupFileRow = ({ f }: { f: any }) => {
+  const [isPathExpanded, setIsPathExpanded] = useState(false);
+
+  return (
+    <tr className="border-b border-border hover:bg-surface transition-colors">
+      <td className="p-3">
+        <div 
+          onClick={() => setIsPathExpanded(!isPathExpanded)}
+          className={`cursor-pointer transition-all hover:text-accent font-jetbrains ${isPathExpanded ? 'break-all text-accent' : 'truncate max-w-[450px] block'}`}
+          title={isPathExpanded ? "Cliquez pour réduire" : f.chemin}
+        >
+          {f.chemin}
+        </div>
+      </td>
+      <td className="p-3">
+        {f.extension ? (
+          <span className="inline-block px-2 py-0.5 rounded-full text-[0.68rem] bg-[rgba(108,143,255,0.15)] text-accent uppercase font-jetbrains">
+            {f.extension}
+          </span>
+        ) : '—'}
+      </td>
+      <td className="p-3 whitespace-nowrap">{fmtSize(f.taille)}</td>
+      <td className="p-3 whitespace-nowrap">{fmtDate(f.date_modification)}</td>
+      <td className="p-3">
+        <span className="inline-block px-2 py-0.5 rounded-full text-[0.68rem] font-semibold bg-[rgba(167,139,250,0.15)] text-accent2">
+          {f.nas_origine || '?'}
+        </span>
+      </td>
+      <td className="p-3">
+        <div className="flex gap-2">
+          <button 
+            onClick={() => navigator.clipboard.writeText(f.chemin)} 
+            className="p-1 rounded bg-surface border border-border text-text3 hover:text-text" 
+            title="Copier le chemin"
+          >
+            <Copy className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </td>
+    </tr>
+  );
+};
+
 export const CleanupTab = () => {
-  const queryClient = useQueryClient();
   const [years, setYears] = useState(2);
   const [report, setReport] = useState<any>(null);
   const [currentCategory, setCurrentCategory] = useState<string | null>(null);
-  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+
+  const { data: sources } = useSources();
+  const [selectedNas, setSelectedNas] = useState<string[]>([]);
+  const [nasDropdownOpen, setNasDropdownOpen] = useState(false);
+  const nasRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleClick = (e: MouseEvent) => {
+      if (nasRef.current && !nasRef.current.contains(e.target as Node)) {
+        setNasDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClick);
+    return () => document.removeEventListener('mousedown', handleClick);
+  }, []);
+
+  const toggleNas = (nasName: string) => {
+    setSelectedNas(prev => 
+      prev.includes(nasName) 
+        ? prev.filter(n => n !== nasName) 
+        : [...prev, nasName]
+    );
+  };
 
   const { mutateAsync: scan, isPending: isScanning, error: scanError } = useMutation({
-    mutationFn: () => fetchCleanupScan({ years }),
+    mutationFn: () => fetchCleanupScan({ years, nas: selectedNas }),
     onSuccess: (data) => {
       setReport(data);
       setCurrentCategory(null);
-      setSelectedPaths(new Set());
     }
   });
-
-  const { mutateAsync: deleteFiles, isPending: isDeleting } = useMutation({
-    mutationFn: (paths: string[]) => deleteCleanupFiles(paths),
-    onSuccess: () => {
-      // Invalider le cache global pour rafraîchir le Dashboard et la Recherche
-      queryClient.invalidateQueries();
-      // Re-scan after success
-      scan();
-    }
-  });
-
-  const handleSelectAll = (checked: boolean, paths: string[]) => {
-    if (checked) {
-      setSelectedPaths(new Set([...selectedPaths, ...paths]));
-    } else {
-      const newSet = new Set(selectedPaths);
-      paths.forEach(p => newSet.delete(p));
-      setSelectedPaths(newSet);
-    }
-  };
-
-  const handleSelect = (checked: boolean, path: string) => {
-    const newSet = new Set(selectedPaths);
-    if (checked) newSet.add(path);
-    else newSet.delete(path);
-    setSelectedPaths(newSet);
-  };
 
   const exportCSV = () => {
     if (!report) return;
@@ -96,47 +133,23 @@ export const CleanupTab = () => {
     URL.revokeObjectURL(url);
   };
 
-  const executeDelete = async () => {
-    const pathsArr = Array.from(selectedPaths);
-    if (pathsArr.length === 0) return;
-    if (window.confirm(`Supprimer définitivement ${pathsArr.length} fichier(s) ? Cette action est irréversible.`)) {
-      await deleteFiles(pathsArr);
-    }
-  };
-
   const renderFilesTable = (files: any[]) => {
-    const allPaths = files.map(f => f.chemin);
-    const allSelected = allPaths.length > 0 && allPaths.every(p => selectedPaths.has(p));
-
     return (
       <div className="overflow-x-auto rounded-[12px] border border-border">
         <table className="w-full border-collapse text-[0.85rem] text-left">
           <thead>
             <tr>
-              <th className="p-3 bg-bg3 border-b border-border w-10">
-                <input type="checkbox" checked={allSelected} onChange={e => handleSelectAll(e.target.checked, allPaths)} className="accent-accent" />
-              </th>
               <th className="p-3 text-[0.72rem] font-semibold uppercase tracking-wider text-text3 bg-bg3 border-b border-border">Chemin</th>
               <th className="p-3 text-[0.72rem] font-semibold uppercase tracking-wider text-text3 bg-bg3 border-b border-border">Ext.</th>
               <th className="p-3 text-[0.72rem] font-semibold uppercase tracking-wider text-text3 bg-bg3 border-b border-border">Taille</th>
               <th className="p-3 text-[0.72rem] font-semibold uppercase tracking-wider text-text3 bg-bg3 border-b border-border">Modifié</th>
+              <th className="p-3 text-[0.72rem] font-semibold uppercase tracking-wider text-text3 bg-bg3 border-b border-border">NAS</th>
               <th className="p-3 text-[0.72rem] font-semibold uppercase tracking-wider text-text3 bg-bg3 border-b border-border"></th>
             </tr>
           </thead>
           <tbody>
             {files.map(f => (
-              <tr key={f.chemin} className="border-b border-border hover:bg-surface">
-                <td className="p-3"><input type="checkbox" checked={selectedPaths.has(f.chemin)} onChange={e => handleSelect(e.target.checked, f.chemin)} className="accent-accent" /></td>
-                <td className="p-3"><div className="truncate max-w-[380px]" title={f.chemin}>{f.chemin}</div></td>
-                <td className="p-3">{f.extension && <span className="inline-block px-2 py-0.5 rounded-full text-[0.68rem] bg-[rgba(108,143,255,0.15)] text-accent uppercase">{f.extension}</span>}</td>
-                <td className="p-3 whitespace-nowrap">{fmtSize(f.taille)}</td>
-                <td className="p-3 whitespace-nowrap">{fmtDate(f.date_modification)}</td>
-                <td className="p-3">
-                  <div className="flex gap-2">
-                    <button onClick={() => navigator.clipboard.writeText(f.chemin)} className="p-1 rounded bg-surface border border-border text-text3 hover:text-text"><Copy className="w-3.5 h-3.5" /></button>
-                  </div>
-                </td>
-              </tr>
+              <CleanupFileRow key={f.chemin} f={f} />
             ))}
           </tbody>
         </table>
@@ -175,17 +188,66 @@ export const CleanupTab = () => {
 
   return (
     <div className="animate-in fade-in duration-500 pb-20">
-      <div className="flex items-center gap-4 bg-surface border border-border rounded-xl p-5 mb-8">
+      <div className="flex flex-wrap md:flex-nowrap items-center gap-4 bg-surface border border-border rounded-xl p-5 mb-8">
         <div className="flex-1">
-          <h2 className="text-lg font-bold mb-1 flex items-center gap-2"><div className="w-6 h-6 flex justify-center items-center bg-accent text-white rounded"><AlertCircle className="w-4 h-4" /></div> Mode Nettoyage</h2>
-          <p className="text-sm text-text3">Detecte les fichiers inutiles (doublons, vides, parasites). L'analyse est en lecture séléctive (Dry-run).</p>
+          <h2 className="text-lg font-bold mb-1 flex items-center gap-2">
+            <div className="w-6 h-6 flex justify-center items-center bg-accent text-white rounded">
+              <AlertCircle className="w-4 h-4" />
+            </div> 
+            Mode Nettoyage
+          </h2>
+          <p className="text-sm text-text3">
+            Détecte les fichiers inutiles (doublons, vides, parasites). L'analyse est en lecture seule.
+          </p>
         </div>
-        <div className="flex items-center gap-3 border-l border-border pl-6">
-          <div className="text-sm text-text2 flex items-center gap-2">
+        
+        <div className="flex flex-wrap items-center gap-3 border-l border-border pl-6">
+          {/* NAS Dropdown */}
+          <div className="relative" ref={nasRef}>
+            <button 
+              type="button"
+              onClick={() => setNasDropdownOpen(!nasDropdownOpen)}
+              className="flex items-center justify-between gap-1.5 py-2 px-3.5 bg-bg border border-border2 rounded text-text2 text-xs cursor-pointer min-w-[150px] hover:border-accent transition-colors"
+            >
+              <span className="truncate max-w-[110px]">
+                {selectedNas.length ? `NAS (${selectedNas.length})` : 'Tous les NAS'}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+            
+            {nasDropdownOpen && (
+              <div className="absolute top-full right-0 mt-1 z-50 bg-bg2 border border-border2 rounded p-2 min-w-[180px] max-h-[200px] overflow-y-auto shadow-custom">
+                {sources && sources.length > 0 ? (
+                  sources.map(s => (
+                    <label key={s} className="flex items-center gap-2 px-2 py-1 rounded cursor-pointer text-xs hover:bg-surface2 transition-colors">
+                      <input 
+                        type="checkbox" 
+                        checked={selectedNas.includes(s)}
+                        onChange={() => toggleNas(s)}
+                        className="accent-accent"
+                      />
+                      <span>{s}</span>
+                    </label>
+                  ))
+                ) : (
+                  <div className="text-xs text-text3 p-2 text-center">Aucun NAS disponible</div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="text-sm text-text2 flex items-center gap-2 whitespace-nowrap">
             Anciens de
-            <input type="number" min="1" value={years} onChange={e => setYears(Number(e.target.value))} className="w-16 bg-bg text-text border border-border2 rounded px-2 py-1 text-center font-bold outline-none" />
+            <input 
+              type="number" 
+              min="1" 
+              value={years} 
+              onChange={e => setYears(Number(e.target.value))} 
+              className="w-16 bg-bg text-text border border-border2 rounded px-2 py-1 text-center font-bold outline-none" 
+            />
             ans
           </div>
+          
           <button 
             onClick={() => scan()}
             disabled={isScanning}
@@ -196,13 +258,26 @@ export const CleanupTab = () => {
         </div>
       </div>
 
-      {scanError && <div className="text-danger p-4 bg-danger/10 border border-danger/20 rounded-xl mb-6">❌ Erreur lors de l'analyse : {scanError.message}</div>}
+      {scanError && (
+        <div className="text-danger p-4 bg-danger/10 border border-danger/20 rounded-xl mb-6">
+          ❌ Erreur lors de l'analyse : {scanError.message}
+        </div>
+      )}
 
       {report && (
         <>
           <div className="flex justify-between items-center mb-6">
-            <span className="text-sm font-semibold text-text2">✅ Analyse terminée — {report.summary?.total_candidates?.toLocaleString('fr-FR')} candidats détectés</span>
-            {report.summary?.total_candidates > 0 && <button onClick={exportCSV} className="flex items-center gap-1.5 px-3 py-1.5 text-[0.78rem] bg-surface border border-border2 text-text2 rounded hover:bg-surface2 hover:text-text transition-colors"><Download className="w-3.5 h-3.5" /> Exporter rapport CSV</button>}
+            <span className="text-sm font-semibold text-text2">
+              ✅ Analyse terminée — {report.summary?.total_candidates?.toLocaleString('fr-FR')} candidats détectés
+            </span>
+            {report.summary?.total_candidates > 0 && (
+              <button 
+                onClick={exportCSV} 
+                className="flex items-center gap-1.5 px-3 py-1.5 text-[0.78rem] bg-surface border border-border2 text-text2 rounded hover:bg-surface2 hover:text-text transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" /> Exporter rapport CSV
+              </button>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4 mb-8">
@@ -219,7 +294,9 @@ export const CleanupTab = () => {
                   <div className="text-2xl mb-2">{meta.icon}</div>
                   <div className="text-xs text-text3 font-bold uppercase tracking-wide mb-1">{meta.name}</div>
                   <div className={`text-3xl font-black mb-1 ${meta.color}`}>{count?.toLocaleString('fr-FR') || 0}</div>
-                  <div className="text-[0.75rem] text-text3 mt-2 border-t border-border pt-1">{fmtSize(data.total_size_bytes)} récupérables</div>
+                  <div className="text-[0.75rem] text-text3 mt-2 border-t border-border pt-1">
+                    {fmtSize(data.total_size_bytes)} récupérables
+                  </div>
                 </div>
               );
             })}
@@ -227,24 +304,6 @@ export const CleanupTab = () => {
 
           {renderDetail()}
         </>
-      )}
-
-      {selectedPaths.size > 0 && (
-        <div className="fixed bottom-0 left-0 right-0 p-4 pl-64 flex justify-center z-50 pointer-events-none">
-          <div className="bg-surface border border-danger/40 rounded-xl p-3 px-6 shadow-[0_10px_30px_rgba(239,68,68,0.2)] flex items-center gap-6 pointer-events-auto animate-in slide-in-from-bottom-10">
-            <div className="font-bold text-text">
-              <span className="text-danger bg-danger/10 px-2 py-0.5 rounded mr-2">{selectedPaths.size}</span>
-              fichiers sélectionnés
-            </div>
-            <button 
-              disabled={isDeleting}
-              onClick={executeDelete}
-              className="bg-danger text-white px-5 py-2 rounded-lg font-bold text-sm shadow hover:bg-red-600 transition-colors flex items-center gap-2"
-            >
-              {isDeleting ? <Spinner className="w-4 h-4 border-white border-t-transparent" /> : <>🗑 Supprimer définitivement</>}
-            </button>
-          </div>
-        </div>
       )}
     </div>
   );

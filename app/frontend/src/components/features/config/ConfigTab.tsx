@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { runScan, fetchScanStatus, importCSV } from '../../../api/scan';
+import { useSources } from '../../../hooks/useSearch';
 import { Spinner } from '../../ui/Spinner';
 import { Play, Upload, CheckCircle2, AlertCircle, FileText } from 'lucide-react';
 
@@ -9,6 +10,7 @@ export const ConfigTab = () => {
   const [scanPath, setScanPath] = useState('');
   const [scanLabel, setScanLabel] = useState('');
   const [recreateIndex, setRecreateIndex] = useState(false);
+  const { data: sources } = useSources();
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [importMessage, setImportMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [scanMessage, setScanMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -168,8 +170,28 @@ export const ConfigTab = () => {
                     placeholder="Ex: DOSSIER_PARTAGE"
                     value={scanLabel}
                     onChange={(e) => setScanLabel(e.target.value)}
+                    list="used-nas-labels"
                     className="w-full bg-bg text-text text-sm border border-border2 rounded-lg px-3 py-2 outline-none focus:border-accent transition-colors"
                   />
+                  <datalist id="used-nas-labels">
+                    {sources?.map(s => <option key={s} value={s} />)}
+                  </datalist>
+                  
+                  {sources && sources.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5 items-center">
+                      <span className="text-[10px] text-text3 uppercase tracking-wider">Réutiliser :</span>
+                      {sources.map(s => (
+                        <button
+                          key={s}
+                          type="button"
+                          onClick={() => setScanLabel(s)}
+                          className="text-[10px] px-2 py-0.5 rounded-full border border-border2 hover:border-accent hover:text-accent hover:bg-accent/5 transition-all bg-bg/50 text-text2 font-semibold"
+                        >
+                          {s}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2 mt-2">

@@ -5,19 +5,31 @@ import { useState, useRef, useEffect } from 'react';
 import { cn } from '../../ui/Card';
 
 const PREDEFINED_TAGS = ["à archiver", "projet terminé", "doublon probable", "à vérifier", "important", "temporaire"];
+const COMMON_EXTENSIONS = ["pdf", "mp4", "jpg", "png", "docx", "xlsx", "zip", "txt"];
 
 export const SearchBar = () => {
-  const { q, source, ext, tags, date_mode, date_start, date_end, setQuery, setFilters, toggleTag, reset } = useSearchStore();
+  const { q, source, ext, tags, date_mode, date_start, date_end, setQuery, setFilters, toggleTag, toggleSource, toggleExtension, reset } = useSearchStore();
   const { data: sources } = useSources();
   const { data: serverTags } = useTagsList();
   
   const [tagDropdownOpen, setTagDropdownOpen] = useState(false);
+  const [sourceDropdownOpen, setSourceDropdownOpen] = useState(false);
+  const [extDropdownOpen, setExtDropdownOpen] = useState(false);
+
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const sourceDropdownRef = useRef<HTMLDivElement>(null);
+  const extDropdownRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const handleClick = (e: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
         setTagDropdownOpen(false);
+      }
+      if (sourceDropdownRef.current && !sourceDropdownRef.current.contains(e.target as Node)) {
+        setSourceDropdownOpen(false);
+      }
+      if (extDropdownRef.current && !extDropdownRef.current.contains(e.target as Node)) {
+        setExtDropdownOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClick);
@@ -39,31 +51,75 @@ export const SearchBar = () => {
         />
       </div>
 
-      <select 
-        value={source || ''}
-        onChange={(e) => setFilters({ source: e.target.value })}
-        className="py-2.5 px-3.5 bg-surface border border-border2 rounded-radius text-text text-sm outline-none cursor-pointer min-w-[140px] focus:border-accent transition-colors"
-      >
-        <option value="" className="bg-bg2">Toutes les sources</option>
-        {sources?.map(s => <option key={s} value={s} className="bg-bg2">{s}</option>)}
-      </select>
+      {/* Dropdown Sources Multi-choix */}
+      <div className="relative" ref={sourceDropdownRef}>
+        <button 
+          onClick={() => setSourceDropdownOpen(!sourceDropdownOpen)}
+          className={cn(
+            "flex items-center justify-between gap-1.5 py-2.5 px-3.5 bg-surface border border-border2 rounded-radius text-text2 text-sm cursor-pointer min-w-[160px] hover:border-accent transition-colors",
+            source?.length ? "border-accent text-text" : ""
+          )}
+        >
+          <span>{source?.length ? `Sources (${source.length})` : 'Toutes les sources'}</span>
+          <ChevronDown className="w-4 h-4" />
+        </button>
+        
+        {sourceDropdownOpen && (
+          <div className="absolute top-full left-0 mt-1 z-50 bg-bg2 border border-border2 rounded-radius p-2 min-w-[200px] max-h-[240px] overflow-y-auto shadow-custom">
+            {sources && sources.length > 0 ? (
+              sources.map(src => (
+                <label key={src} className="flex items-center gap-2 px-2 py-1.5 rounded-md cursor-pointer text-[0.82rem] hover:bg-surface2 transition-colors">
+                  <input 
+                    type="checkbox" 
+                    checked={source?.includes(src) || false}
+                    onChange={() => toggleSource(src)}
+                    className="accent-accent"
+                  />
+                  <span className="text-xs px-2 py-0.5 rounded-full border border-border2 bg-surface text-text2">
+                    {src}
+                  </span>
+                </label>
+              ))
+            ) : (
+              <div className="text-xs text-text3 p-2 text-center">Aucune source disponible</div>
+            )}
+          </div>
+        )}
+      </div>
 
-      <select 
-        value={ext || ''}
-        onChange={(e) => setFilters({ ext: e.target.value })}
-        className="py-2.5 px-3.5 bg-surface border border-border2 rounded-radius text-text text-sm outline-none cursor-pointer min-w-[140px] focus:border-accent transition-colors"
-      >
-        <option value="" className="bg-bg2">Toutes extensions</option>
-        <option value="pdf" className="bg-bg2">PDF</option>
-        <option value="mp4" className="bg-bg2">MP4</option>
-        <option value="jpg" className="bg-bg2">JPG</option>
-        <option value="png" className="bg-bg2">PNG</option>
-        <option value="docx" className="bg-bg2">DOCX</option>
-        <option value="xlsx" className="bg-bg2">XLSX</option>
-        <option value="zip" className="bg-bg2">ZIP</option>
-        <option value="txt" className="bg-bg2">TXT</option>
-      </select>
+      {/* Dropdown Extensions Multi-choix */}
+      <div className="relative" ref={extDropdownRef}>
+        <button 
+          onClick={() => setExtDropdownOpen(!extDropdownOpen)}
+          className={cn(
+            "flex items-center justify-between gap-1.5 py-2.5 px-3.5 bg-surface border border-border2 rounded-radius text-text2 text-sm cursor-pointer min-w-[160px] hover:border-accent transition-colors",
+            ext?.length ? "border-accent text-text" : ""
+          )}
+        >
+          <span>{ext?.length ? `Extensions (${ext.length})` : 'Toutes extensions'}</span>
+          <ChevronDown className="w-4 h-4" />
+        </button>
+        
+        {extDropdownOpen && (
+          <div className="absolute top-full left-0 mt-1 z-50 bg-bg2 border border-border2 rounded-radius p-2 min-w-[180px] max-h-[240px] overflow-y-auto shadow-custom">
+            {COMMON_EXTENSIONS.map(extension => (
+              <label key={extension} className="flex items-center gap-2 px-2 py-1.5 rounded-md cursor-pointer text-[0.82rem] hover:bg-surface2 transition-colors">
+                <input 
+                  type="checkbox" 
+                  checked={ext?.includes(extension) || false}
+                  onChange={() => toggleExtension(extension)}
+                  className="accent-accent"
+                />
+                <span className="text-xs px-2 py-0.5 rounded-full border border-border2 bg-surface text-text2 uppercase font-jetbrains">
+                  {extension}
+                </span>
+              </label>
+            ))}
+          </div>
+        )}
+      </div>
 
+      {/* Dropdown Tags */}
       <div className="relative" ref={dropdownRef}>
         <button 
           onClick={() => setTagDropdownOpen(!tagDropdownOpen)}

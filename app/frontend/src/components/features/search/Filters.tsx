@@ -10,8 +10,8 @@ export const Filters = () => {
   const exportCSV = () => {
     const params = new URLSearchParams();
     if (q) params.append('q', q);
-    if (source) params.append('source', source);
-    if (ext) params.append('ext', ext);
+    source?.forEach(s => params.append('source', s));
+    ext?.forEach(e => params.append('ext', e));
     if (empty) params.append('empty', 'true');
     if (sort) params.append('sort', sort);
     if (order) params.append('order', order);
@@ -23,7 +23,13 @@ export const Filters = () => {
     window.location.href = '/api/export/csv?' + params.toString();
   };
 
-  const hasFilters = Boolean(q || source || ext || empty || (tags && tags.length > 0));
+  const hasFilters = Boolean(
+    q || 
+    (source && source.length > 0) || 
+    (ext && ext.length > 0) || 
+    empty || 
+    (tags && tags.length > 0)
+  );
   const showExport = hasFilters || (data?.total && data.total > 0);
 
   return (
@@ -63,6 +69,8 @@ export const Filters = () => {
           <option value="date_modification" className="bg-bg2">Date</option>
           <option value="taille" className="bg-bg2">Taille</option>
           <option value="nom_fichier.keyword" className="bg-bg2">Nom</option>
+          <option value="extension" className="bg-bg2">Extension</option>
+          <option value="nas_origine" className="bg-bg2">Source NAS</option>
         </select>
         
         <select 

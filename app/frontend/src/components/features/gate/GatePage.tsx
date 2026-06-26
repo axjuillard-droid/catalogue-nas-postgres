@@ -82,6 +82,10 @@ export const GatePage: React.FC<GatePageProps> = ({ onConnect }) => {
 
       {/* Top Banner Designation */}
       <div className="mb-8 flex flex-col items-center z-10">
+        <div className="flex items-center gap-4 mb-4 bg-surface2/20 p-2.5 px-4 rounded-xl border border-border2/30">
+          <img src="/logo_marine_national.png" alt="Marine Nationale" className="h-14 w-auto object-contain filter drop-shadow-[0_0_8px_rgba(108,143,255,0.2)]" />
+          <img src="/logo_CENTEX.png" alt="CENTEX" className="h-14 w-auto object-contain filter drop-shadow-[0_0_8px_rgba(108,143,255,0.2)]" />
+        </div>
         <div className="flex items-center gap-3 bg-[rgba(108,143,255,0.05)] border border-accent/20 px-4 py-1.5 rounded-full shadow-inner mb-2 animate-pulse">
           <Radio className="w-4 h-4 text-accent animate-pulse" />
           <span className="text-xs uppercase font-bold tracking-[0.2em] text-accent">Liaison Tactique Aéronavale</span>

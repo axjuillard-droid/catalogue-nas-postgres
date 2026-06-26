@@ -2,6 +2,7 @@ import client from './client';
 
 export interface CleanupScanParams {
   years: number;
+  nas?: string[];
 }
 
 export const fetchCleanupScan = async (params: CleanupScanParams): Promise<any> => {
@@ -9,7 +10,3 @@ export const fetchCleanupScan = async (params: CleanupScanParams): Promise<any> 
   return data;
 };
 
-export const deleteCleanupFiles = async (paths: string[]): Promise<any> => {
-  const { data } = await client.post('/cleanup/delete', { paths });
-  return data;
-};

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { FileRecord } from '../../../types';
 import { TagPill, TagEditor } from './TagEditor';
 import { Copy, File, FileText, Image, Video, Table, Archive, Code2, Music } from 'lucide-react';
+import { useSearchStore } from '../../../store/searchStore';
 
 const fmtDate = (d?: string) => {
   if (!d) return '—';
@@ -35,6 +36,25 @@ export const FileRow = ({ file }: { file: FileRecord }) => {
   const [editorOpen, setEditorOpen] = useState(false);
   const [isNameExpanded, setIsNameExpanded] = useState(false);
   const [isPathExpanded, setIsPathExpanded] = useState(false);
+  const q = useSearchStore(state => state.q) || '';
+
+  const showExpandedName = isNameExpanded || (q && file.nom_fichier.toLowerCase().includes(q.toLowerCase()));
+  const showExpandedPath = isPathExpanded || (q && file.chemin_complet.toLowerCase().includes(q.toLowerCase()));
+
+  const highlightText = (text: string, search: string) => {
+    if (!search) return <span>{text}</span>;
+    const escapedSearch = search.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+    const parts = text.split(new RegExp(`(${escapedSearch})`, 'gi'));
+    return (
+      <span>
+        {parts.map((part, i) => 
+          part.toLowerCase() === search.toLowerCase() 
+            ? <mark key={i} className="bg-[#fef08a] text-[#1e293b] font-bold px-0.5 rounded-sm">{part}</mark> 
+            : part
+        )}
+      </span>
+    );
+  };
 
   const handleCopy = () => {
     navigator.clipboard.writeText(file.chemin_complet || '');
@@ -49,10 +69,10 @@ export const FileRow = ({ file }: { file: FileRecord }) => {
           </div>
           <span 
             onClick={() => setIsNameExpanded(!isNameExpanded)}
-            className={`font-medium cursor-pointer transition-all hover:text-accent ${isNameExpanded ? 'break-all' : 'truncate max-w-[240px] block'} text-[0.85rem]`}
-            title={isNameExpanded ? "Cliquez pour réduire" : file.nom_fichier}
+            className={`font-medium cursor-pointer transition-all hover:text-accent ${showExpandedName ? 'break-all' : 'truncate max-w-[240px] block'} text-[0.85rem]`}
+            title={showExpandedName ? "Cliquez pour réduire" : file.nom_fichier}
           >
-            {file.nom_fichier}
+            {highlightText(file.nom_fichier, q)}
           </span>
         </div>
       </td>
@@ -61,10 +81,10 @@ export const FileRow = ({ file }: { file: FileRecord }) => {
         <div className="flex items-center gap-2">
           <span 
             onClick={() => setIsPathExpanded(!isPathExpanded)}
-            className={`cursor-pointer transition-all hover:text-text2 font-jetbrains ${isPathExpanded ? 'break-all' : 'truncate max-w-[320px] block'} text-[0.78rem] text-text3`}
-            title={isPathExpanded ? "Cliquez pour réduire" : file.chemin_complet}
+            className={`cursor-pointer transition-all hover:text-text2 font-jetbrains ${showExpandedPath ? 'break-all' : 'truncate max-w-[320px] block'} text-[0.78rem] text-text3`}
+            title={showExpandedPath ? "Cliquez pour réduire" : file.chemin_complet}
           >
-            {file.chemin_complet}
+            {highlightText(file.chemin_complet, q)}
           </span>
           <button onClick={handleCopy} className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-surface2 text-text3 hover:text-text transition-all" title="Copier le chemin">
             <Copy className="w-3.5 h-3.5" />
